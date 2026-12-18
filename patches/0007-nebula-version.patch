@@ -1,0 +1,16 @@
+diff --git a/Source/WebKit/UIProcess/API/C/win/WKView.cpp b/Source/WebKit/UIProcess/API/C/win/WKView.cpp
+index 13788d7e2bf..c649ecc82eb 100644
+--- a/Source/WebKit/UIProcess/API/C/win/WKView.cpp
++++ b/Source/WebKit/UIProcess/API/C/win/WKView.cpp
+@@ -33,6 +33,11 @@
+ 
+ using namespace WebKit;
+ 
++extern "C" WK_EXPORT const char* NebulaEngineVersion()
++{
++    return "0.3.0-dev";
++}
++
+ WKViewRef WKViewCreate(RECT rect, WKPageConfigurationRef configurationRef, HWND parentWindow)
+ {
+     return toAPI(&WebView::create(rect, *toImpl(configurationRef), parentWindow).leakRef());

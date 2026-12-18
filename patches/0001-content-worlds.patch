@@ -1,0 +1,107 @@
+--- a/Source/cmake/OptionsWin.cmake
++++ b/Source/cmake/OptionsWin.cmake
+@@ -67,6 +67,7 @@
+ # TODO: Audit the features list
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_API_TESTS PUBLIC ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_ATTACHMENT_ELEMENT PUBLIC ON)
++WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_CONTENT_EXTENSIONS PUBLIC ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_CURSOR_VISIBILITY PUBLIC ON)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_DEVICE_ORIENTATION PUBLIC OFF)
+ WEBKIT_OPTION_DEFAULT_PORT_VALUE(ENABLE_DRAG_SUPPORT PUBLIC ON)
+--- a/Source/WebKit/UIProcess/API/C/WKUserScriptRef.h
++++ b/Source/WebKit/UIProcess/API/C/WKUserScriptRef.h
+@@ -37,6 +37,9 @@
+ 
+ WK_EXPORT WKUserScriptRef WKUserScriptCreateWithSource(WKStringRef source, _WKUserScriptInjectionTime injectionTime, bool forMainFrameOnly);
+ 
++#define WK_HAVE_USER_SCRIPT_MATCH_PATTERNS_AND_WORLDS 1
++WK_EXPORT WKUserScriptRef WKUserScriptCreateWithSourceAndMatchPatterns(WKStringRef, _WKUserScriptInjectionTime, bool, WKArrayRef allow, WKArrayRef block, WKStringRef world);
++
+ WK_EXPORT WKStringRef WKUserScriptCopySource(WKUserScriptRef userScript);
+ WK_EXPORT _WKUserScriptInjectionTime WKUserScriptGetInjectionTime(WKUserScriptRef userScript);
+ WK_EXPORT bool WKUserScriptGetMainFrameOnly(WKUserScriptRef userScript);
+--- a/Source/WebKit/UIProcess/API/C/WKUserContentControllerRef.h
++++ b/Source/WebKit/UIProcess/API/C/WKUserContentControllerRef.h
+@@ -45,6 +45,8 @@
+ 
+ typedef void (*WKScriptMessageHandlerCallback)(WKScriptMessageRef message, WKCompletionListenerRef reply, const void *context);
+ WK_EXPORT void WKUserContentControllerAddScriptMessageHandler(WKUserContentControllerRef userContentController, WKStringRef name, WKScriptMessageHandlerCallback callback, const void* context);
++#define WK_HAVE_SCRIPT_MESSAGE_HANDLER_IN_WORLD 1
++WK_EXPORT void WKUserContentControllerAddScriptMessageHandlerInWorld(WKUserContentControllerRef, WKStringRef name, WKStringRef world, WKScriptMessageHandlerCallback, const void* context);
+ WK_EXPORT void WKUserContentControllerRemoveAllUserMessageHandlers(WKUserContentControllerRef userContentController);
+ 
+ #ifdef __cplusplus
+--- a/Source/WebKit/UIProcess/API/C/WKUserScriptRef.cpp
++++ b/Source/WebKit/UIProcess/API/C/WKUserScriptRef.cpp
+@@ -27,6 +27,7 @@
+ #include "WKUserScriptRef.h"
+ 
+ #include "APIArray.h"
++#include "APIString.h"
+ #include "APIUserScript.h"
+ #include "WKAPICast.h"
+ 
+--- a/Source/WebKit/UIProcess/API/C/WKUserScriptRef.cpp
++++ b/Source/WebKit/UIProcess/API/C/WKUserScriptRef.cpp
+@@ -42,6 +42,39 @@
+     return toAPILeakingRef(API::UserScript::create(WebCore::UserScript { toWTFString(sourceRef), { }, { }, { }, toUserScriptInjectionTime(injectionTime), forMainFrameOnly ? WebCore::UserContentInjectedFrames::InjectInTopFrameOnly : WebCore::UserContentInjectedFrames::InjectInAllFrames }, API::ContentWorld::pageContentWorldSingleton()));
+ }
+ 
++static std::optional<Vector<String>> orionPatterns(WKArrayRef patterns)
++{
++    Vector<String> result;
++    if (!patterns)
++        return result;
++    Ref array = *toImpl(patterns);
++    for (size_t i = 0; i < array->size(); ++i) {
++        RefPtr entry = array->at<API::String>(i);
++        if (!entry || entry->string().isEmpty())
++            return std::nullopt;
++        result.append(entry->string());
++    }
++    return result;
++}
++
++WKUserScriptRef WKUserScriptCreateWithSourceAndMatchPatterns(WKStringRef source, _WKUserScriptInjectionTime time, bool topOnly, WKArrayRef allow, WKArrayRef block, WKStringRef worldName)
++{
++    auto allowed = orionPatterns(allow);
++    auto blocked = orionPatterns(block);
++    // An empty WebCore allowlist would grant access to every URL.
++    if (!allowed || allowed->isEmpty() || !blocked || !source)
++        return nullptr;
++    Ref<API::ContentWorld> world = API::ContentWorld::pageContentWorldSingleton();
++    if (worldName) {
++        auto name = toWTFString(worldName);
++        if (name.isEmpty())
++            return nullptr;
++        world = API::ContentWorld::sharedWorldWithName(name);
++    }
++    auto frames = topOnly ? WebCore::UserContentInjectedFrames::InjectInTopFrameOnly : WebCore::UserContentInjectedFrames::InjectInAllFrames;
++    return toAPILeakingRef(API::UserScript::create(WebCore::UserScript { toWTFString(source), { }, WTF::move(*allowed), WTF::move(*blocked), toUserScriptInjectionTime(time), frames }, world.get()));
++}
++
+ WKStringRef WKUserScriptCopySource(WKUserScriptRef userScriptRef)
+ {
+     return toCopiedAPI(toImpl(userScriptRef)->userScript().source());
+--- a/Source/WebKit/UIProcess/API/C/WKUserContentControllerRef.cpp
++++ b/Source/WebKit/UIProcess/API/C/WKUserContentControllerRef.cpp
+@@ -115,6 +115,19 @@
+     protect(toImpl(userContentController))->addUserScriptMessageHandler(handler);
+ }
+ 
++void WKUserContentControllerAddScriptMessageHandlerInWorld(WKUserContentControllerRef controller, WKStringRef wkName, WKStringRef worldName, WKScriptMessageHandlerCallback callback, const void* context)
++{
++    if (!worldName)
++        return WKUserContentControllerAddScriptMessageHandler(controller, wkName, callback, context);
++    auto identifier = toWTFString(worldName);
++    if (identifier.isEmpty())
++        return;
++    Ref world = API::ContentWorld::sharedWorldWithName(identifier);
++    auto name = toWTFString(wkName);
++    auto handler = WebKit::WebScriptMessageHandler::create(makeUnique<WebScriptMessageClient>(name, callback, context), name, world.get());
++    protect(toImpl(controller))->addUserScriptMessageHandler(handler);
++}
++
+ void WKUserContentControllerRemoveAllUserMessageHandlers(WKUserContentControllerRef userContentController)
+ {
+     protect(toImpl(userContentController))->removeAllUserMessageHandlers();

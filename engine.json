@@ -1,0 +1,14 @@
+{
+  "name": "nebula-webkit",
+  "version": "0.3.0-dev",
+  "repository": "https://github.com/WebKit/WebKit.git",
+  "revision": "1c9d29101ec2ee917fa8509bc72fb28eaf9623e2",
+  "vcpkg": "7d5f3c6241729acbbb7774f54bf687429aaf6492",
+  "triplet": "x64-windows-webkit",
+  "features": [
+    "web",
+    "skia",
+    "woff2",
+    "avif"
+  ]
+}

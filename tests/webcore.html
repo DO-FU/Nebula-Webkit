@@ -1,0 +1,69 @@
+<!doctype html>
+<meta charset="utf-8"><title>Preparing</title>
+<style>body{margin:0;background:#111}video{width:100%;height:100vh}</style>
+<video controls muted playsinline></video>
+<script>
+const video = document.querySelector("video");
+const mode = location.hash.slice(1);
+const once = (target, name) => new Promise((resolve,reject) => {
+    const failed = () => { cleanup(); reject(Error(name + " failed")); };
+    const done = () => { cleanup(); resolve(); };
+    function cleanup() {
+        target.removeEventListener("error",failed);
+        target.removeEventListener(name,done);
+    }
+    target.addEventListener(name,done);
+    target.addEventListener("error",failed);
+});
+const delay = ms => new Promise(resolve => setTimeout(resolve,ms));
+async function append(buffer,file) {
+    const response = await fetch(file);
+    if (!response.ok) throw Error("HTTP " + response.status);
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    const chunk = file==="vp9.webm" || file==="av1.mp4" ? 8191 : 2000003;
+    for (let i=0;i<bytes.length;i+=chunk) {
+        const ready = once(buffer,"updateend");
+        buffer.appendBuffer(bytes.subarray(i,i+chunk));
+        await ready;
+    }
+    if (!buffer.buffered.length) throw Error("no ranges for " + file);
+}
+async function test() {
+    video.muted = true;
+    if (mode !== "hls") {
+        const source = new MediaSource();
+        const opened = once(source,"sourceopen");
+        video.src = URL.createObjectURL(source);
+        await opened;
+        URL.revokeObjectURL(video.src);
+        const [file,mime] = {
+            mse:['video.mp4','video/mp4; codecs="avc1.42C028"'],
+            vp9:['vp9.webm','video/webm; codecs="vp9"'],
+            av1:['av1.mp4','video/mp4; codecs="av01.0.08M.08"']
+        }[mode];
+        const picture = source.addSourceBuffer(mime);
+        const sound = source.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+        await Promise.all([append(picture,file),append(sound,"audio.mp4")]);
+        source.endOfStream();
+    } else {
+        const item = document.createElement("source");
+        item.type = "application/vnd.apple.mpegurl";
+        item.src = "index.m3u8";
+        video.append(item);
+    }
+    await video.play();
+    await delay(800);
+    const sample = () => {
+        const q = video.getVideoPlaybackQuality();
+        return [video.currentTime,q.totalVideoFrames,q.droppedVideoFrames];
+    };
+    const [t,f,d] = sample();
+    await delay(4000);
+    const [time,frames,drops] = sample();
+    const ok = video.videoHeight === 1080 && time-t >= 3.8 && frames-f >= 114 && drops-d <= 6;
+    document.title = (ok ? "PASS " : "FAIL ") + mode + " " + JSON.stringify({
+        height: video.videoHeight, advanced: time-t, frames:frames-f, dropped:drops-d
+    });
+}
+test().catch(e=>document.title="FAIL "+mode+" "+String(e));
+</script>

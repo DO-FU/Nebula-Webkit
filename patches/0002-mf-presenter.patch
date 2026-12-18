@@ -1,0 +1,424 @@
+diff --git a/Source/WebCore/platform/graphics/win/MediaPlayerPrivateMediaFoundation.cpp b/Source/WebCore/platform/graphics/win/MediaPlayerPrivateMediaFoundation.cpp
+index 45ad1158604..9e505dcaf5d 100644
+--- a/Source/WebCore/platform/graphics/win/MediaPlayerPrivateMediaFoundation.cpp
++++ b/Source/WebCore/platform/graphics/win/MediaPlayerPrivateMediaFoundation.cpp
+@@ -209,6 +209,10 @@ void MediaPlayerPrivateMediaFoundation::getSupportedTypes(HashSet<String>& types
+ 
+ MediaPlayer::SupportsType MediaPlayerPrivateMediaFoundation::supportsType(const MediaEngineSupportParameters& parameters)
+ {
++#if ENABLE(MEDIA_SOURCE)
++    if (parameters.platformType == PlatformMediaDecodingType::MediaSource)
++        return MediaPlayer::SupportsType::IsNotSupported;
++#endif
+     if (!parameters.type)
+         return MediaPlayer::SupportsType::IsNotSupported;
+ 
+@@ -218,6 +222,15 @@ MediaPlayer::SupportsType MediaPlayerPrivateMediaFoundation::supportsType(const
+     return MediaPlayer::SupportsType::IsNotSupported;
+ }
+ 
++#if ENABLE(MEDIA_SOURCE)
++void MediaPlayerPrivateMediaFoundation::load(const URL&, const LoadOptions&, MediaSourcePrivateClient&)
++{
++    m_networkState = MediaPlayer::NetworkState::FormatError;
++    if (RefPtr player = m_player.get())
++        player->networkStateChanged();
++}
++#endif
++
+ void MediaPlayerPrivateMediaFoundation::load(const String& url)
+ {
+     auto player = m_player.get();
+@@ -260,6 +273,13 @@ bool MediaPlayerPrivateMediaFoundation::supportsFullscreen() const
+     return true;
+ }
+ 
++std::optional<VideoPlaybackQualityMetrics> MediaPlayerPrivateMediaFoundation::videoPlaybackQualityMetrics()
++{
++    if (!m_presenter)
++        return std::nullopt;
++    return m_presenter->metrics();
++}
++
+ FloatSize MediaPlayerPrivateMediaFoundation::naturalSize() const
+ {
+     Locker locker { m_cachedNaturalSizeLock };
+@@ -619,6 +639,11 @@ bool MediaPlayerPrivateMediaFoundation::createTopologyFromSource()
+     if (FAILED(MFCreateTopology(&m_topology)))
+         return false;
+ 
++    // Let the topology loader negotiate a hardware transform when available.
++    // Keep its software fallback for unsupported devices, codecs and profiles.
++    m_topology->SetUINT32(MF_TOPOLOGY_HARDWARE_MODE, MFTOPOLOGY_HWMODE_USE_HARDWARE);
++    m_topology->SetUINT32(MF_TOPOLOGY_DXVA_MODE, MFTOPOLOGY_DXVA_FULL);
++
+     // Create the presentation descriptor for the media source.
+     if (FAILED(m_mediaSource->CreatePresentationDescriptor(&m_sourcePD)))
+         return false;
+@@ -937,7 +962,7 @@ MediaPlayerPrivateMediaFoundation::CustomVideoPresenter::CustomVideoPresenter(Me
+     m_sourceRect.bottom = 1;
+     m_sourceRect.right = 1;
+ 
+-    lazyInitialize(m_presenterEngine, makeUnique<Direct3DPresenter>());
++    lazyInitialize(m_presenterEngine, makeUnique<Direct3DPresenter>(mediaPlayer->m_weakThis));
+     m_scheduler.setPresenter(m_presenterEngine.get());
+ }
+ 
+@@ -1454,6 +1479,8 @@ static bool areMediaTypesEqual(IMFMediaType* type1, IMFMediaType* type2)
+     return S_OK == type1->IsEqual(type2, &flags);
+ }
+ 
++static HRESULT GetVideoDisplayArea(IMFMediaType*, MFVideoArea*);
++
+ static FloatSize calculateNaturalSize(IMFMediaType* mediaType)
+ {
+     UINT32 width = 0, height = 0;
+@@ -1461,13 +1488,23 @@ static FloatSize calculateNaturalSize(IMFMediaType* mediaType)
+     if (FAILED(hr) || !height)
+         return FloatSize();
+ 
++    // Decoders may pad the allocation to a macroblock boundary. Expose
++    // only the visible picture, preserving full-frame content without a crop.
++    MFVideoArea aperture { };
++    if (SUCCEEDED(GetVideoDisplayArea(mediaType, &aperture))
++        && aperture.Area.cx > 0 && aperture.Area.cy > 0
++        && static_cast<UINT32>(aperture.Area.cx) <= width && static_cast<UINT32>(aperture.Area.cy) <= height) {
++        width = aperture.Area.cx;
++        height = aperture.Area.cy;
++    }
++
+     UINT32 pixelAspectRatioNumerator = 0;
+     UINT32 pixelAspectRatioDenominator = 0;
+     hr = MFGetAttributeRatio(mediaType, MF_MT_PIXEL_ASPECT_RATIO, &pixelAspectRatioNumerator, &pixelAspectRatioDenominator);
+     if (SUCCEEDED(hr) && pixelAspectRatioNumerator && pixelAspectRatioDenominator)
+         return FloatSize(float(width) * pixelAspectRatioNumerator / pixelAspectRatioDenominator, height);
+ 
+-    return FloatSize();
++    return FloatSize(width, height);
+ }
+ 
+ HRESULT MediaPlayerPrivateMediaFoundation::CustomVideoPresenter::setMediaType(IMFMediaType* mediaType)
+@@ -1527,10 +1564,6 @@ HRESULT MediaPlayerPrivateMediaFoundation::CustomVideoPresenter::setMediaType(IM
+         m_scheduler.setFrameRate(defaultFrameRate);
+     }
+ 
+-    // Update natural size
+-    if (m_mediaPlayer)
+-        m_mediaPlayer->setNaturalSize(calculateNaturalSize(mediaType));
+-
+     ASSERT(mediaType);
+     m_mediaType = mediaType;
+ 
+@@ -1590,8 +1623,16 @@ HRESULT MediaPlayerPrivateMediaFoundation::CustomVideoPresenter::renegotiateMedi
+ 
+         if (FAILED(hr))
+             setMediaType(nullptr);
+-        else
++        else {
++            // The presenter output is resized to the CSS box. HTML videoWidth
++            // and videoHeight must describe the stream, not that destination.
++            COMPtr<IMFMediaType> inputType;
++            if (FAILED(m_mixer->GetInputCurrentType(0, &inputType)))
++                inputType = mixerType;
++            if (m_mediaPlayer && inputType)
++                m_mediaPlayer->setNaturalSize(calculateNaturalSize(inputType.get()));
+             foundMediaType = true;
++        }
+     }
+ 
+     return hr;
+@@ -1607,14 +1648,6 @@ HRESULT MediaPlayerPrivateMediaFoundation::CustomVideoPresenter::processInputNot
+         return MF_E_TRANSFORM_TYPE_NOT_SET;
+     } 
+     
+-    // Invalidate the video area
+-    if (m_mediaPlayer) {
+-        callOnMainThread([weakPtr = m_mediaPlayer->m_weakThis] {
+-            if (weakPtr)
+-                weakPtr->invalidateVideoArea();
+-        });
+-    }
+-
+     // Process sample
+     processOutputLoop();
+ 
+@@ -2476,9 +2509,11 @@ HRESULT MediaPlayerPrivateMediaFoundation::VideoScheduler::processSample(IMFSamp
+ 
+             // Since sleeping is using the system clock, we need to convert the sleep time
+             // from presentation time to system time.
+-            nextSleepTime = (LONG)(nextSleepTime / std::abs(m_playbackRate));
+-
+-            presentNow = false;
++            // A zero delay requeues the same sample in a busy loop.
++            if (m_playbackRate) {
++                nextSleepTime = std::max<LONG>(1, static_cast<LONG>(nextSleepTime / std::abs(m_playbackRate)));
++                presentNow = false;
++            }
+         }
+     }
+ 
+@@ -2578,7 +2613,8 @@ static HRESULT findAdapter(IDirect3D9* direct3D9, HMONITOR monitor, UINT& adapte
+     return hr;
+ }
+ 
+-MediaPlayerPrivateMediaFoundation::Direct3DPresenter::Direct3DPresenter()
++MediaPlayerPrivateMediaFoundation::Direct3DPresenter::Direct3DPresenter(WeakPtr<MediaPlayerPrivateMediaFoundation> target)
++    : m_repaintTarget(WTF::move(target))
+ {
+     SetRectEmpty(&m_destRect);
+ 
+@@ -2767,33 +2803,49 @@ HRESULT MediaPlayerPrivateMediaFoundation::Direct3DPresenter::presentSample(IMFS
+     if (sample) {
+         COMPtr<IMFMediaBuffer> buffer;
+         hr = sample->GetBufferByIndex(0, &buffer);
++        if (FAILED(hr))
++            return hr;
+         hr = MFGetService(buffer.get(), MR_BUFFER_SERVICE, __uuidof(IDirect3DSurface9), (void**)&surface);
+-    } else if (m_surfaceRepaint) {
+-        // Use the last surface.
++    } else if (m_surfaceRepaint)
+         surface = m_surfaceRepaint;
+-    }
+ 
+     if (surface) {
+-        UINT width = m_destRect.right - m_destRect.left;
+-        UINT height = m_destRect.bottom - m_destRect.top;
+-
+-        if (width > 0 && height > 0) {
+-            if (!m_memSurface || m_width != width || m_height != height) {
+-                D3DFORMAT format = D3DFMT_A8R8G8B8;
+-                D3DSURFACE_DESC desc;
+-                if (SUCCEEDED(surface->GetDesc(&desc)))
+-                    format = desc.Format;
+-                m_memSurface.clear();
+-                hr = m_device->CreateOffscreenPlainSurface(width, height, format, D3DPOOL_SYSTEMMEM, &m_memSurface, nullptr);
+-                m_width = width;
+-                m_height = height;
+-            }
+-            // Copy data from video memory to system memory
+-            hr = m_device->GetRenderTargetData(surface.get(), m_memSurface.get());
+-            if (FAILED(hr)) {
+-                m_memSurface = nullptr;
+-                hr = S_OK;
++        // A pending resize can change the destination before the decoder
++        // changes its output. D3D9 requires equal source and readback sizes.
++        D3DSURFACE_DESC source { };
++        hr = surface->GetDesc(&source);
++        if (FAILED(hr))
++            return hr;
++
++        COMPtr<IDirect3DSurface9> readback = m_stagingSurface;
++        D3DSURFACE_DESC cached { };
++        if (!readback || FAILED(readback->GetDesc(&cached)) || source.Width != cached.Width
++            || source.Height != cached.Height || source.Format != cached.Format) {
++            readback.clear();
++            hr = m_device->CreateOffscreenPlainSurface(source.Width, source.Height, source.Format, D3DPOOL_SYSTEMMEM, &readback, nullptr);
++            if (FAILED(hr))
++                return hr;
++        }
++        hr = m_device->GetRenderTargetData(surface.get(), readback.get());
++        if (SUCCEEDED(hr)) {
++            Locker frameLocker { m_frameLock };
++            if (sample) {
++                ++m_metrics.totalVideoFrames;
++                if (m_unpainted)
++                    ++m_metrics.droppedVideoFrames;
++                m_unpainted = true;
+             }
++            m_stagingSurface = WTF::move(m_memSurface);
++            m_memSurface = WTF::move(readback);
++#if USE(SKIA)
++            m_cachedFrame.reset();
++#endif
++            // A mixer notification can precede presentation by several frames.
++            // Request paint only once the corresponding pixels are readable.
++            callOnMainThread([target = m_repaintTarget] {
++                if (target)
++                    target->invalidateVideoArea();
++            });
+         }
+ 
+         // Keep the last surface for repaints.
+@@ -2813,64 +2865,43 @@ HRESULT MediaPlayerPrivateMediaFoundation::Direct3DPresenter::presentSample(IMFS
+ #if USE(SKIA)
+ void MediaPlayerPrivateMediaFoundation::Direct3DPresenter::paintCurrentFrame(GraphicsContext& context, const FloatRect& destRect)
+ {
+-    int width = m_destRect.right - m_destRect.left;
+-    int height = m_destRect.bottom - m_destRect.top;
+-
+-    if (!width || !height)
+-        return;
+-
+-    Locker<Lock> locker { m_lock };
+-
+-    if (!m_memSurface)
+-        return;
+-    D3DSURFACE_DESC desc;
+-    if (FAILED(m_memSurface->GetDesc(&desc)))
+-        return;
+-
+-    SkColorType colorType = kUnknown_SkColorType;
+-    switch (desc.Format) {
+-    case D3DFMT_A8R8G8B8:
+-        colorType = kRGBA_8888_SkColorType;
+-        break;
+-    case D3DFMT_X8R8G8B8:
+-        colorType = kRGB_888x_SkColorType;
+-        break;
+-    default:
+-        return;
+-    }
++    sk_sp<SkImage> skImage;
++    {
++        Locker locker { m_frameLock };
++        if (!m_memSurface)
++            return;
++        // A resize, overlay or expose can repaint one sample many times.
++        // Preserve the immutable pixel snapshot until the next successful readback.
++        if (!m_cachedFrame) {
++            D3DSURFACE_DESC desc { };
++            if (FAILED(m_memSurface->GetDesc(&desc)) || !desc.Width || !desc.Height)
++                return;
++            if (desc.Format != D3DFMT_A8R8G8B8 && desc.Format != D3DFMT_X8R8G8B8)
++                return;
+ 
+-    D3DLOCKED_RECT lockedRect;
+-    if (FAILED(m_memSurface->LockRect(&lockedRect, nullptr, D3DLOCK_READONLY)))
+-        return;
+-    auto* data = static_cast<const DWORD*>(lockedRect.pBits);
+-
+-    int pitchInByte = lockedRect.Pitch;
+-    ASSERT(!(pitchInByte % 4));
+-    int pitchInDWORD = pitchInByte / 4;
+-    auto wholeInput = unsafeMakeSpan(data, pitchInDWORD * height);
+-    Vector<byte> buffer(wholeInput.size_bytes());
+-    auto wholeOutput = buffer.mutableSpan();
+-
+-    for (unsigned y = 0; y < height; ++y) {
+-        auto lineInput = wholeInput.subspan(pitchInDWORD * y, pitchInDWORD);
+-        auto lineOutput = wholeOutput.subspan(pitchInByte * y, pitchInByte);
+-        auto output = lineOutput.begin();
+-        for (auto d : lineInput) {
+-            *output++ = LOBYTE(HIWORD(d));
+-            *output++ = HIBYTE(LOWORD(d));
+-            *output++ = LOBYTE(LOWORD(d));
+-            *output++ = HIBYTE(HIWORD(d));
++            // Both D3D formats are BGRA in little-endian memory. Skia can
++            // consume this layout without a per-pixel red/blue swap.
++            auto alpha = desc.Format == D3DFMT_X8R8G8B8 ? kOpaque_SkAlphaType : kUnpremul_SkAlphaType;
++            auto info = SkImageInfo::Make(desc.Width, desc.Height, kBGRA_8888_SkColorType, alpha);
++            D3DLOCKED_RECT pixels { };
++            if (FAILED(m_memSurface->LockRect(&pixels, nullptr, D3DLOCK_READONLY)))
++                return;
++            // The destination may defer drawing beyond UnlockRect.
++            if (pixels.pBits && pixels.Pitch > 0 && static_cast<size_t>(pixels.Pitch) >= info.minRowBytes())
++                m_cachedFrame = SkImages::RasterFromPixmapCopy(SkPixmap(info, pixels.pBits, pixels.Pitch));
++            m_memSurface->UnlockRect();
++        }
++        skImage = m_cachedFrame;
++        if (skImage && m_unpainted) {
++            ++m_metrics.displayCompositedVideoFrames;
++            m_unpainted = false;
+         }
+     }
+-
+-    auto imageInfo = SkImageInfo::Make(width, height, colorType, kUnpremul_SkAlphaType);
+-    auto pixmap = SkPixmap(imageInfo, wholeOutput.data(), pitchInByte);
+-    auto skImage = SkImages::RasterFromPixmap(pixmap, nullptr, nullptr);
++    if (!skImage)
++        return;
++    FloatRect srcRect(0, 0, skImage->width(), skImage->height());
+     auto image = NativeImage::create(WTF::move(skImage));
+-    FloatRect srcRect(0, 0, width, height);
+     context.drawNativeImage(*image, destRect, srcRect);
+-
+-    m_memSurface->UnlockRect();
+ }
+ #endif
+ 
+diff --git a/Source/WebCore/platform/graphics/win/MediaPlayerPrivateMediaFoundation.h b/Source/WebCore/platform/graphics/win/MediaPlayerPrivateMediaFoundation.h
+index 4d27cc9622f..10e675d9310 100644
+--- a/Source/WebCore/platform/graphics/win/MediaPlayerPrivateMediaFoundation.h
++++ b/Source/WebCore/platform/graphics/win/MediaPlayerPrivateMediaFoundation.h
+@@ -30,7 +30,11 @@
+ 
+ #include "COMPtr.h"
+ #include "MediaPlayerPrivate.h"
++#include "VideoPlaybackQualityMetrics.h"
+ 
++#if USE(SKIA)
++#include <skia/core/SkImage.h>
++#endif
+ #include <Mferror.h>
+ #include <d3d9.h>
+ #include <dxva2api.h>
+@@ -71,6 +75,9 @@ public:
+     static bool isAvailable();
+ 
+     void load(const String& url) final;
++#if ENABLE(MEDIA_SOURCE)
++    void load(const URL&, const LoadOptions&, MediaSourcePrivateClient&) final;
++#endif
+     void cancelLoad() final;
+ 
+     void play() final;
+@@ -79,6 +86,7 @@ public:
+     bool supportsFullscreen() const final;
+ 
+     FloatSize naturalSize() const final;
++    std::optional<VideoPlaybackQualityMetrics> videoPlaybackQualityMetrics() final;
+ 
+     bool hasVideo() const final;
+     bool hasAudio() const final;
+@@ -258,7 +266,7 @@ private:
+     class Direct3DPresenter {
+         WTF_MAKE_TZONE_ALLOCATED(Direct3DPresenter);
+     public:
+-        Direct3DPresenter();
++        explicit Direct3DPresenter(WeakPtr<MediaPlayerPrivateMediaFoundation>);
+         ~Direct3DPresenter();
+ 
+         enum DeviceState {
+@@ -283,6 +291,12 @@ private:
+         HRESULT checkDeviceState(DeviceState&);
+         HRESULT presentSample(IMFSample*, LONGLONG target);
+ 
++        VideoPlaybackQualityMetrics metrics()
++        {
++            Locker locker { m_frameLock };
++            return m_metrics;
++        }
++
+         UINT refreshRate() const { return m_displayMode.RefreshRate; }
+ 
+         void paintCurrentFrame(GraphicsContext&, const FloatRect&);
+@@ -303,11 +317,19 @@ private:
+         COMPtr<IDirect3D9Ex> m_direct3D9;
+         COMPtr<IDirect3DDevice9Ex> m_device;
+         COMPtr<IDirect3DDeviceManager9> m_deviceManager;
++        WeakPtr<MediaPlayerPrivateMediaFoundation> m_repaintTarget;
+         COMPtr<IDirect3DSurface9> m_surfaceRepaint;
+ 
++        // The scheduler writes staging while the paint thread reads the last
++        // complete frame. Never wait for GetRenderTargetData on the UI thread.
++        COMPtr<IDirect3DSurface9> m_stagingSurface;
++        Lock m_frameLock;
+         COMPtr<IDirect3DSurface9> m_memSurface;
+-        int m_width { 0 };
+-        int m_height { 0 };
++        VideoPlaybackQualityMetrics m_metrics;
++        bool m_unpainted { false };
++#if USE(SKIA)
++        sk_sp<SkImage> m_cachedFrame;
++#endif
+     };
+ 
+     class CustomVideoPresenter
+@@ -322,6 +344,7 @@ private:
+         WTF_MAKE_TZONE_ALLOCATED(CustomVideoPresenter);
+     public:
+         CustomVideoPresenter(MediaPlayerPrivateMediaFoundation*);
++        VideoPlaybackQualityMetrics metrics() { return m_presenterEngine->metrics(); }
+         ~CustomVideoPresenter();
+ 
+         HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, __RPC__deref_out void __RPC_FAR *__RPC_FAR *ppvObject) override;

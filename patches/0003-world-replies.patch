@@ -1,0 +1,50 @@
+--- a/Source/WebKit/UIProcess/API/C/WKPage.h
++++ b/Source/WebKit/UIProcess/API/C/WKPage.h
+@@ -244,6 +244,8 @@
+ WK_EXPORT void WKPageEvaluateJavaScriptInMainFrame(WKPageRef page, WKStringRef script, void* context, WKPageEvaluateJavaScriptFunction function);
+ WK_EXPORT void WKPageEvaluateJavaScriptInFrame(WKPageRef page, WKFrameInfoRef frame, WKStringRef script, void* context, WKPageEvaluateJavaScriptFunction function);
+ WK_EXPORT void WKPageCallAsyncJavaScript(WKPageRef page, WKStringRef script, WKDictionaryRef arguments, WKFrameInfoRef frame, void* context, WKPageEvaluateJavaScriptFunction callback);
++#define WK_HAVE_ASYNC_JAVASCRIPT_IN_WORLD 1
++WK_EXPORT void WKPageCallAsyncJavaScriptInWorld(WKPageRef page, WKStringRef script, WKDictionaryRef arguments, WKStringRef worldName, void* context, WKPageEvaluateJavaScriptFunction callback);
+ WK_EXPORT void WKPageCallAsyncJavaScriptWithoutUserGesture(WKPageRef page, WKStringRef script, WKDictionaryRef arguments, WKFrameInfoRef frame, void* context, WKPageEvaluateJavaScriptFunction callback);
+ 
+ typedef void (*WKPageGetSourceForFrameFunction)(WKStringRef, WKErrorRef, void*);
+--- a/Source/WebKit/UIProcess/API/C/WKPage.cpp
++++ b/Source/WebKit/UIProcess/API/C/WKPage.cpp
+@@ -2814,7 +2814,7 @@
+     });
+ }
+ 
+-static void callAsyncJavaScript(bool withUserGesture, WKPageRef page, WKStringRef script, WKDictionaryRef arguments, WKFrameInfoRef frame, void* context, WKPageEvaluateJavaScriptFunction callback)
++static void callAsyncJavaScript(bool withUserGesture, WKPageRef page, WKStringRef script, WKDictionaryRef arguments, WKFrameInfoRef frame, void* context, WKPageEvaluateJavaScriptFunction callback, API::ContentWorld& world = API::ContentWorld::pageContentWorldSingleton())
+ {
+     auto extractArguments = [] (API::Dictionary* dictionary) -> std::optional<Vector<std::pair<String, JavaScriptEvaluationResult>>> {
+         if (!dictionary)
+@@ -2843,7 +2843,7 @@
+         extractArguments(protect(toImpl(arguments)).get()),
+         withUserGesture ? WebCore::ForceUserGesture::Yes : WebCore::ForceUserGesture::No,
+         RemoveTransientActivation::Yes
+-    }, frameID, API::ContentWorld::pageContentWorldSingleton(), !!callback, [context, callback] (auto&& result) {
++    }, frameID, world, !!callback, [context, callback] (auto&& result) {
+         if (!callback)
+             return;
+         if (result)
+@@ -2851,6 +2851,18 @@
+         else
+             callback(nullptr, nullptr, context);
+     });
++}
++
++void WKPageCallAsyncJavaScriptInWorld(WKPageRef page, WKStringRef script, WKDictionaryRef arguments, WKStringRef worldName, void* context, WKPageEvaluateJavaScriptFunction callback)
++{
++    auto name = toWTFString(worldName);
++    if (name.isEmpty()) {
++        if (callback)
++            callback(nullptr, nullptr, context);
++        return;
++    }
++    Ref world = API::ContentWorld::sharedWorldWithName(name);
++    callAsyncJavaScript(false, page, script, arguments, nullptr, context, callback, world.get());
+ }
+ 
+ void WKPageCallAsyncJavaScript(WKPageRef page, WKStringRef script, WKDictionaryRef arguments, WKFrameInfoRef frame, void* context, WKPageEvaluateJavaScriptFunction callback)

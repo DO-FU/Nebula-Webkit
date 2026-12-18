@@ -1,0 +1,751 @@
+diff --git a/Source/WebCore/PlatformWin.cmake b/Source/WebCore/PlatformWin.cmake
+index 28abcb91d74..45e9b8d3e68 100644
+--- a/Source/WebCore/PlatformWin.cmake
++++ b/Source/WebCore/PlatformWin.cmake
+@@ -233,6 +233,15 @@ elseif (USE_SKIA)
+     )
+ endif ()
+ 
++if (ENABLE_VIDEO AND USE_MEDIA_FOUNDATION AND ENABLE_MEDIA_SOURCE AND ENABLE_ENCRYPTED_MEDIA)
++    add_library(NebulaCdm STATIC "${CMAKE_SOURCE_DIR}/../media/NebulaCdm.cpp")
++    target_compile_options(NebulaCdm PRIVATE /EHsc /bigobj /clang:-fexceptions)
++    target_link_libraries(NebulaCdm PUBLIC mfplat mf mfuuid)
++    list(APPEND WebCore_PRIVATE_INCLUDE_DIRECTORIES "${CMAKE_SOURCE_DIR}/../media")
++    list(APPEND WebCore_SOURCES platform/encryptedmedia/NebulaCDM.cpp)
++    list(APPEND WebCore_LIBRARIES NebulaCdm)
++endif ()
++
+ if (USE_WOFF2)
+     # The WOFF2 libraries don't compile as DLLs on Windows, so add in
+     # the additional libraries WOFF2::dec requires
+diff --git a/Source/WebCore/platform/encryptedmedia/CDMFactory.cpp b/Source/WebCore/platform/encryptedmedia/CDMFactory.cpp
+index 7123e4b97b3..348bafcfcfc 100644
+--- a/Source/WebCore/platform/encryptedmedia/CDMFactory.cpp
++++ b/Source/WebCore/platform/encryptedmedia/CDMFactory.cpp
+@@ -30,6 +30,11 @@
+ 
+ #if ENABLE(ENCRYPTED_MEDIA)
+ 
++#if !USE(GSTREAMER) && !USE(AVFOUNDATION)
++#include "CDMClearKey.h"
++#include "NebulaCDM.h"
++#endif
++
+ #include "MediaStrategy.h"
+ #include "PlatformStrategies.h"
+ #include <mutex>
+@@ -62,8 +67,10 @@ void CDMFactory::unregisterFactory(CDMFactory& factory)
+ }
+ 
+ #if !USE(GSTREAMER) && !USE(AVFOUNDATION)
+-void CDMFactory::platformRegisterFactories(Vector<WeakRef<CDMFactory>>&)
++void CDMFactory::platformRegisterFactories(Vector<WeakRef<CDMFactory>>& factories)
+ {
++    factories.append(CDMFactoryClearKey::singleton());
++    factories.append(CDMFactoryNebula::singleton());
+ }
+ #endif
+ 
+diff --git a/Source/WebCore/platform/encryptedmedia/CDMInstance.h b/Source/WebCore/platform/encryptedmedia/CDMInstance.h
+index fa014e9cabd..50f76721aee 100644
+--- a/Source/WebCore/platform/encryptedmedia/CDMInstance.h
++++ b/Source/WebCore/platform/encryptedmedia/CDMInstance.h
+@@ -101,6 +101,7 @@ public:
+         ClearKey,
+         FairPlayStreaming,
+         Remote,
++        Nebula,
+ #if ENABLE(THUNDER)
+         Thunder,
+ #endif
+diff --git a/Source/WebCore/platform/encryptedmedia/NebulaCDM.cpp b/Source/WebCore/platform/encryptedmedia/NebulaCDM.cpp
+new file mode 100644
+index 00000000000..4a3694526f1
+--- /dev/null
++++ b/Source/WebCore/platform/encryptedmedia/NebulaCDM.cpp
+@@ -0,0 +1,467 @@
++/*
++ * Copyright (C) 2026 OrionCE / Nebula-WebKit Contributors. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
++ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
++ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
++ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
++ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
++ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "NebulaCDM.h"
++
++#if ENABLE(ENCRYPTED_MEDIA)
++
++#include "CDMKeySystemConfiguration.h"
++#include "CDMRestrictions.h"
++#include "CDMSessionType.h"
++#include "InitDataRegistry.h"
++#include "NebulaCdmBackend.h"
++#include "SharedBuffer.h"
++#include <algorithm>
++#include <ranges>
++#include <wtf/MainThread.h>
++#include <wtf/NeverDestroyed.h>
++#include <wtf/TZoneMallocInlines.h>
++#include <wtf/text/CString.h>
++#include <wtf/text/StringView.h>
++
++namespace WebCore {
++
++static inline const char* utf8Ptr(const UTF8CString& s)
++{
++    return s.data() ? reinterpret_cast<const char*>(s.data()) : "";
++}
++
++WTF_MAKE_TZONE_ALLOCATED_IMPL(CDMFactoryNebula);
++WTF_MAKE_TZONE_ALLOCATED_IMPL(CDMPrivateNebula);
++
++static CDMKeyStatus toWebCoreKeyStatus(Nebula::Cdm::KeyStatus status)
++{
++    switch (status) {
++    case Nebula::Cdm::KeyStatus::Usable:
++        return CDMKeyStatus::Usable;
++    case Nebula::Cdm::KeyStatus::Expired:
++        return CDMKeyStatus::Expired;
++    case Nebula::Cdm::KeyStatus::Released:
++        return CDMKeyStatus::Released;
++    case Nebula::Cdm::KeyStatus::OutputRestricted:
++        return CDMKeyStatus::OutputRestricted;
++    case Nebula::Cdm::KeyStatus::OutputDownscaled:
++        return CDMKeyStatus::OutputDownscaled;
++    case Nebula::Cdm::KeyStatus::StatusPending:
++        return CDMKeyStatus::StatusPending;
++    case Nebula::Cdm::KeyStatus::InternalError:
++    default:
++        return CDMKeyStatus::InternalError;
++    }
++}
++
++static CDMMessageType toWebCoreMessageType(Nebula::Cdm::MessageType type)
++{
++    switch (type) {
++    case Nebula::Cdm::MessageType::LicenseRequest:
++        return CDMMessageType::LicenseRequest;
++    case Nebula::Cdm::MessageType::LicenseRenewal:
++        return CDMMessageType::LicenseRenewal;
++    case Nebula::Cdm::MessageType::LicenseRelease:
++        return CDMMessageType::LicenseRelease;
++    case Nebula::Cdm::MessageType::IndividualizationRequest:
++        return CDMMessageType::IndividualizationRequest;
++    default:
++        return CDMMessageType::LicenseRequest;
++    }
++}
++
++static Nebula::Cdm::SessionType toNebulaSessionType(CDMSessionType type)
++{
++    switch (type) {
++    case CDMSessionType::Temporary:
++        return Nebula::Cdm::SessionType::Temporary;
++    case CDMSessionType::PersistentUsageRecord:
++        return Nebula::Cdm::SessionType::PersistentUsageRecord;
++    case CDMSessionType::PersistentLicense:
++        return Nebula::Cdm::SessionType::PersistentLicense;
++    default:
++        return Nebula::Cdm::SessionType::Temporary;
++    }
++}
++
++static CDMInstanceSessionClient::KeyStatusVector toWebCoreKeys(const std::vector<Nebula::Cdm::KeyStatusEntry>& entries)
++{
++    CDMInstanceSessionClient::KeyStatusVector result;
++    result.reserveInitialCapacity(entries.size());
++    for (const auto& entry : entries)
++        result.append({ SharedBuffer::create(std::span<const uint8_t>(entry.keyId.data(), entry.keyId.size())), toWebCoreKeyStatus(entry.status) });
++    return result;
++}
++
++CDMFactoryNebula& CDMFactoryNebula::singleton()
++{
++    static NeverDestroyed<CDMFactoryNebula> s_factory;
++    return s_factory;
++}
++
++CDMFactoryNebula::CDMFactoryNebula() = default;
++CDMFactoryNebula::~CDMFactoryNebula() = default;
++
++bool CDMFactoryNebula::supportsKeySystem(const String& keySystem)
++{
++    auto utf8 = makeUTF8CString(keySystem);
++    return Nebula::Cdm::supportsKeySystem(utf8Ptr(utf8));
++}
++
++std::unique_ptr<CDMPrivate> CDMFactoryNebula::createCDM(const String& keySystem, const String&, const CDMPrivateClient&)
++{
++    if (!supportsKeySystem(keySystem))
++        return nullptr;
++    return makeUnique<CDMPrivateNebula>(String(keySystem));
++}
++
++CDMPrivateNebula::CDMPrivateNebula(String&& keySystem)
++    : m_keySystem(WTF::move(keySystem))
++{
++}
++
++CDMPrivateNebula::~CDMPrivateNebula() = default;
++
++Vector<String> CDMPrivateNebula::supportedInitDataTypes() const
++{
++    return {
++        InitDataRegistry::cencName(),
++        InitDataRegistry::keyidsName(),
++        InitDataRegistry::webmName(),
++    };
++}
++
++Vector<String> CDMPrivateNebula::supportedRobustnesses() const
++{
++    return {
++        emptyString(),
++        "SW_SECURE_CRYPTO"_s,
++        "SW_SECURE_DECODE"_s,
++        "SW_SECURE_AUDIO"_s,
++        "HW_SECURE_CRYPTO"_s,
++        "HW_SECURE_DECODE"_s,
++        "HW_SECURE_ALL"_s,
++        "150"_s,
++        "2000"_s,
++        "3000"_s,
++    };
++}
++
++static bool containsPersistentLicenseType(const Vector<CDMSessionType>& types)
++{
++    return std::ranges::find(types, CDMSessionType::PersistentLicense) != types.end();
++}
++
++bool CDMPrivateNebula::supportsConfiguration(const CDMKeySystemConfiguration& configuration) const
++{
++    if (configuration.persistentState == CDMRequirement::Required && !containsPersistentLicenseType(configuration.sessionTypes))
++        return false;
++    return true;
++}
++
++bool CDMPrivateNebula::supportsConfigurationWithRestrictions(const CDMKeySystemConfiguration& configuration, const CDMRestrictions& restrictions) const
++{
++    if (configuration.distinctiveIdentifier == CDMRequirement::Required && restrictions.distinctiveIdentifierDenied)
++        return false;
++    if (configuration.distinctiveIdentifier == CDMRequirement::Optional && restrictions.distinctiveIdentifierDenied)
++        return false;
++    if (configuration.persistentState == CDMRequirement::Required && restrictions.persistentStateDenied)
++        return false;
++    if (configuration.persistentState == CDMRequirement::Optional && restrictions.persistentStateDenied)
++        return false;
++    return supportsConfiguration(configuration);
++}
++
++bool CDMPrivateNebula::supportsSessionTypeWithConfiguration(const CDMSessionType& sessionType, const CDMKeySystemConfiguration& configuration) const
++{
++    if (sessionType != CDMSessionType::Temporary && sessionType != CDMSessionType::PersistentLicense)
++        return false;
++    return supportsConfiguration(configuration);
++}
++
++CDMRequirement CDMPrivateNebula::distinctiveIdentifiersRequirement(const CDMKeySystemConfiguration&, const CDMRestrictions& restrictions) const
++{
++    if (restrictions.distinctiveIdentifierDenied)
++        return CDMRequirement::NotAllowed;
++    return CDMRequirement::Optional;
++}
++
++CDMRequirement CDMPrivateNebula::persistentStateRequirement(const CDMKeySystemConfiguration&, const CDMRestrictions& restrictions) const
++{
++    if (restrictions.persistentStateDenied)
++        return CDMRequirement::NotAllowed;
++    return CDMRequirement::Optional;
++}
++
++bool CDMPrivateNebula::distinctiveIdentifiersAreUniquePerOriginAndClearable(const CDMKeySystemConfiguration&) const
++{
++    return true;
++}
++
++RefPtr<CDMInstance> CDMPrivateNebula::createInstance()
++{
++    return adoptRef(new CDMInstanceNebula(m_keySystem));
++}
++
++void CDMPrivateNebula::loadAndInitialize()
++{
++}
++
++bool CDMPrivateNebula::supportsServerCertificates() const
++{
++    return true;
++}
++
++bool CDMPrivateNebula::supportsSessions() const
++{
++    return true;
++}
++
++bool CDMPrivateNebula::supportsInitData(const String& initDataType, const SharedBuffer& initData) const
++{
++    if (initData.isEmpty())
++        return false;
++    return equalLettersIgnoringASCIICase(initDataType, "cenc"_s)
++        || equalLettersIgnoringASCIICase(initDataType, "keyids"_s)
++        || equalLettersIgnoringASCIICase(initDataType, "webm"_s);
++}
++
++RefPtr<SharedBuffer> CDMPrivateNebula::sanitizeResponse(const SharedBuffer& response) const
++{
++    if (response.isEmpty())
++        return nullptr;
++    return response.makeContiguous();
++}
++
++std::optional<String> CDMPrivateNebula::sanitizeSessionId(const String& sessionId) const
++{
++    if (sessionId.isEmpty())
++        return std::nullopt;
++    return sessionId;
++}
++
++CDMInstanceNebula::CDMInstanceNebula(String keySystem)
++    : m_keySystem(WTF::move(keySystem))
++{
++    auto utf8 = makeUTF8CString(m_keySystem);
++    m_backend = Nebula::Cdm::createInstance(utf8Ptr(utf8));
++}
++
++CDMInstanceNebula::~CDMInstanceNebula() = default;
++
++void CDMInstanceNebula::initializeWithConfiguration(const CDMKeySystemConfiguration&, AllowDistinctiveIdentifiers allowDistinctive, AllowPersistentState allowPersistent, SuccessCallback&& callback)
++{
++    bool ok = false;
++    if (m_backend) {
++        auto storeUtf8 = makeUTF8CString(m_storageDirectory);
++        ok = m_backend->initialize(
++            allowDistinctive == AllowDistinctiveIdentifiers::Yes,
++            allowPersistent == AllowPersistentState::Yes,
++            utf8Ptr(storeUtf8));
++    }
++    callback(ok ? SuccessValue::Succeeded : SuccessValue::Failed);
++}
++
++void CDMInstanceNebula::setServerCertificate(Ref<SharedBuffer>&& cert, SuccessCallback&& callback)
++{
++    bool ok = false;
++    if (m_backend) {
++        auto span = cert->span();
++        ok = m_backend->setServerCertificate(std::span<const uint8_t>(span.data(), span.size()));
++    }
++    callback(ok ? SuccessValue::Succeeded : SuccessValue::Failed);
++}
++
++void CDMInstanceNebula::setStorageDirectory(const String& directory)
++{
++    m_storageDirectory = directory;
++}
++
++RefPtr<CDMInstanceSession> CDMInstanceNebula::createSession()
++{
++    if (!m_backend)
++        return nullptr;
++    auto session = m_backend->createSession();
++    if (!session)
++        return nullptr;
++    return adoptRef(new CDMInstanceSessionNebula(WTF::move(session)));
++}
++
++CDMInstanceSessionNebula::CDMInstanceSessionNebula(std::unique_ptr<Nebula::Cdm::CdmSession>&& backend)
++    : m_backend(WTF::move(backend))
++{
++    if (m_backend) {
++        Nebula::Cdm::SessionCallbacks callbacks;
++        WeakPtr weakThis { *this };
++        callbacks.onMessage = [weakThis](Nebula::Cdm::MessageType msgType, std::vector<uint8_t> payload) mutable {
++            callOnMainThread([weakThis, msgType, payload = std::move(payload)]() mutable {
++                if (!weakThis || !weakThis->m_client)
++                    return;
++                RefPtr<CDMInstanceSessionClient> client = weakThis->m_client.get();
++                if (!client)
++                    return;
++                Ref buffer = SharedBuffer::create(std::span<const uint8_t>(payload.data(), payload.size()));
++                client->sendMessage(toWebCoreMessageType(msgType), WTF::move(buffer));
++            });
++        };
++        callbacks.onKeysChanged = [weakThis](std::vector<Nebula::Cdm::KeyStatusEntry> keys) mutable {
++            callOnMainThread([weakThis, keys = std::move(keys)]() mutable {
++                if (!weakThis || !weakThis->m_client)
++                    return;
++                RefPtr<CDMInstanceSessionClient> client = weakThis->m_client.get();
++                if (!client)
++                    return;
++                client->updateKeyStatuses(toWebCoreKeys(keys));
++            });
++        };
++        m_backend->setCallbacks(std::move(callbacks));
++    }
++}
++
++CDMInstanceSessionNebula::~CDMInstanceSessionNebula() = default;
++
++void CDMInstanceSessionNebula::requestLicense(LicenseType licenseType, KeyGroupingStrategy, const String& initDataType, Ref<SharedBuffer>&& initData, LicenseCallback&& callback)
++{
++    if (!m_backend) {
++        callOnMainThread([callback = WTF::move(callback)]() mutable {
++            callback(SharedBuffer::create(), emptyString(), false, Failed);
++        });
++        return;
++    }
++
++    auto typeUtf8 = makeUTF8CString(initDataType);
++    auto span = initData->span();
++    auto res = m_backend->requestLicense(
++        toNebulaSessionType(licenseType),
++        utf8Ptr(typeUtf8),
++        std::span<const uint8_t>(span.data(), span.size()));
++
++    String sessionId = String::fromUTF8(std::span<const char>(res.sessionId.data(), res.sessionId.size()));
++    m_sessionID = sessionId;
++    Ref buffer = SharedBuffer::create(std::span<const uint8_t>(res.message.data(), res.message.size()));
++
++    callOnMainThread([weakThis = WeakPtr { *this }, callback = WTF::move(callback), buffer = WTF::move(buffer), sessionId = WTF::move(sessionId), needsIndiv = res.needsIndividualization, ok = res.ok]() mutable {
++        if (!weakThis)
++            return;
++        callback(WTF::move(buffer), sessionId, needsIndiv, ok ? Succeeded : Failed);
++    });
++}
++
++void CDMInstanceSessionNebula::updateLicense(const String& sessionId, LicenseType licenseType, Ref<SharedBuffer>&& response, LicenseUpdateCallback&& callback)
++{
++    if (!m_backend) {
++        callOnMainThread([callback = WTF::move(callback)]() mutable {
++            callback(false, std::nullopt, std::nullopt, std::nullopt, Failed);
++        });
++        return;
++    }
++
++    auto sidUtf8 = makeUTF8CString(sessionId.isEmpty() ? m_sessionID : sessionId);
++    auto span = response->span();
++    auto res = m_backend->updateLicense(
++        utf8Ptr(sidUtf8),
++        toNebulaSessionType(licenseType),
++        std::span<const uint8_t>(span.data(), span.size()));
++
++    std::optional<KeyStatusVector> changedKeys;
++    if (res.hasChangedKeys)
++        changedKeys = toWebCoreKeys(res.keys);
++
++    std::optional<Message> msg;
++    if (res.hasMessage)
++        msg = std::make_pair(toWebCoreMessageType(res.messageType), SharedBuffer::create(std::span<const uint8_t>(res.message.data(), res.message.size())));
++
++    callOnMainThread([weakThis = WeakPtr { *this }, callback = WTF::move(callback), closed = res.sessionClosed, changedKeys = WTF::move(changedKeys), msg = WTF::move(msg), ok = res.ok]() mutable {
++        if (!weakThis)
++            return;
++        callback(closed, WTF::move(changedKeys), std::nullopt, WTF::move(msg), ok ? Succeeded : Failed);
++    });
++}
++
++void CDMInstanceSessionNebula::loadSession(LicenseType licenseType, const String& sessionId, const String&, LoadSessionCallback&& callback)
++{
++    if (!m_backend) {
++        callOnMainThread([callback = WTF::move(callback)]() mutable {
++            callback(std::nullopt, std::nullopt, std::nullopt, Failed, SessionLoadFailure::Other);
++        });
++        return;
++    }
++
++    auto sidUtf8 = makeUTF8CString(sessionId);
++    std::vector<Nebula::Cdm::KeyStatusEntry> keys;
++    bool loaded = m_backend->loadSession(toNebulaSessionType(licenseType), utf8Ptr(sidUtf8), keys);
++    std::optional<KeyStatusVector> statusVec;
++    if (loaded) {
++        m_sessionID = sessionId;
++        statusVec = toWebCoreKeys(keys);
++    }
++
++    callOnMainThread([weakThis = WeakPtr { *this }, callback = WTF::move(callback), statusVec = WTF::move(statusVec), loaded]() mutable {
++        if (!weakThis)
++            return;
++        callback(WTF::move(statusVec), std::nullopt, std::nullopt, loaded ? Succeeded : Failed, loaded ? SessionLoadFailure::None : SessionLoadFailure::NoSessionData);
++    });
++}
++
++void CDMInstanceSessionNebula::closeSession(const String& sessionId, CloseSessionCallback&& callback)
++{
++    if (m_backend) {
++        auto sidUtf8 = makeUTF8CString(sessionId.isEmpty() ? m_sessionID : sessionId);
++        m_backend->closeSession(utf8Ptr(sidUtf8));
++    }
++    callOnMainThread([weakThis = WeakPtr { *this }, callback = WTF::move(callback)]() mutable {
++        if (!weakThis)
++            return;
++        callback();
++    });
++}
++
++void CDMInstanceSessionNebula::removeSessionData(const String& sessionId, LicenseType licenseType, RemoveSessionDataCallback&& callback)
++{
++    if (!m_backend) {
++        callOnMainThread([callback = WTF::move(callback)]() mutable {
++            callback(KeyStatusVector { }, nullptr, Failed);
++        });
++        return;
++    }
++
++    auto sidUtf8 = makeUTF8CString(sessionId.isEmpty() ? m_sessionID : sessionId);
++    auto res = m_backend->removeSessionData(utf8Ptr(sidUtf8), toNebulaSessionType(licenseType));
++    KeyStatusVector keys = toWebCoreKeys(res.keys);
++    RefPtr<SharedBuffer> msg;
++    if (res.hasMessage)
++        msg = SharedBuffer::create(std::span<const uint8_t>(res.message.data(), res.message.size()));
++
++    callOnMainThread([weakThis = WeakPtr { *this }, callback = WTF::move(callback), keys = WTF::move(keys), msg = WTF::move(msg), ok = res.ok]() mutable {
++        if (!weakThis)
++            return;
++        callback(WTF::move(keys), WTF::move(msg), ok ? Succeeded : Failed);
++    });
++}
++
++void CDMInstanceSessionNebula::storeRecordOfKeyUsage(const String&)
++{
++}
++
++} // namespace WebCore
++
++#endif // ENABLE(ENCRYPTED_MEDIA)
+diff --git a/Source/WebCore/platform/encryptedmedia/NebulaCDM.h b/Source/WebCore/platform/encryptedmedia/NebulaCDM.h
+new file mode 100644
+index 00000000000..db6ce2dbb97
+--- /dev/null
++++ b/Source/WebCore/platform/encryptedmedia/NebulaCDM.h
+@@ -0,0 +1,132 @@
++/*
++ * Copyright (C) 2026 OrionCE / Nebula-WebKit Contributors. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
++ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
++ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
++ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
++ * HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
++ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
++ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
++ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
++ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
++ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
++ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#pragma once
++
++#if ENABLE(ENCRYPTED_MEDIA)
++
++#include "CDMFactory.h"
++#include "CDMInstance.h"
++#include "CDMInstanceSession.h"
++#include "CDMPrivate.h"
++#include <memory>
++#include <wtf/TZoneMalloc.h>
++#include <wtf/WeakPtr.h>
++
++namespace Nebula::Cdm {
++class CdmInstance;
++class CdmSession;
++}
++
++namespace WebCore {
++
++class CDMFactoryNebula final : public CDMFactory {
++    WTF_MAKE_TZONE_ALLOCATED(CDMFactoryNebula);
++public:
++    NODELETE static CDMFactoryNebula& singleton();
++    NODELETE virtual ~CDMFactoryNebula();
++
++    void ref() const final { }
++    void deref() const final { }
++
++    std::unique_ptr<CDMPrivate> createCDM(const String& keySystem, const String& mediaKeysHashSalt, const CDMPrivateClient&) final;
++    bool supportsKeySystem(const String&) final;
++
++private:
++    friend class NeverDestroyed<CDMFactoryNebula>;
++    CDMFactoryNebula();
++};
++
++class CDMPrivateNebula final : public CDMPrivate {
++    WTF_MAKE_TZONE_ALLOCATED(CDMPrivateNebula);
++    WTF_OVERRIDE_DELETE_FOR_CHECKED_PTR(CDMPrivateNebula);
++public:
++    explicit CDMPrivateNebula(String&& keySystem);
++    virtual ~CDMPrivateNebula();
++
++    Vector<String> supportedInitDataTypes() const final;
++    Vector<String> supportedRobustnesses() const final;
++    bool supportsConfiguration(const CDMKeySystemConfiguration&) const final;
++    bool supportsConfigurationWithRestrictions(const CDMKeySystemConfiguration&, const CDMRestrictions&) const final;
++    bool supportsSessionTypeWithConfiguration(const CDMSessionType&, const CDMKeySystemConfiguration&) const final;
++    CDMRequirement distinctiveIdentifiersRequirement(const CDMKeySystemConfiguration&, const CDMRestrictions&) const final;
++    CDMRequirement persistentStateRequirement(const CDMKeySystemConfiguration&, const CDMRestrictions&) const final;
++    bool distinctiveIdentifiersAreUniquePerOriginAndClearable(const CDMKeySystemConfiguration&) const final;
++    RefPtr<CDMInstance> createInstance() final;
++    void loadAndInitialize() final;
++    bool supportsServerCertificates() const final;
++    bool supportsSessions() const final;
++    bool supportsInitData(const String&, const SharedBuffer&) const final;
++    RefPtr<SharedBuffer> sanitizeResponse(const SharedBuffer&) const final;
++    std::optional<String> sanitizeSessionId(const String&) const final;
++
++private:
++    String m_keySystem;
++};
++
++class CDMInstanceNebula final : public CDMInstance {
++public:
++    explicit CDMInstanceNebula(String keySystem);
++    virtual ~CDMInstanceNebula();
++
++    ImplementationType implementationType() const final { return ImplementationType::Nebula; }
++    void initializeWithConfiguration(const CDMKeySystemConfiguration&, AllowDistinctiveIdentifiers, AllowPersistentState, SuccessCallback&&) final;
++    void setServerCertificate(Ref<SharedBuffer>&&, SuccessCallback&&) final;
++    void setStorageDirectory(const String&) final;
++    const String& keySystem() const final { return m_keySystem; }
++    RefPtr<CDMInstanceSession> createSession() final;
++
++private:
++    String m_keySystem;
++    String m_storageDirectory;
++    std::unique_ptr<Nebula::Cdm::CdmInstance> m_backend;
++};
++
++class CDMInstanceSessionNebula final : public CDMInstanceSession, public CanMakeWeakPtr<CDMInstanceSessionNebula> {
++public:
++    explicit CDMInstanceSessionNebula(std::unique_ptr<Nebula::Cdm::CdmSession>&& backend);
++    virtual ~CDMInstanceSessionNebula();
++
++    void setClient(WeakPtr<CDMInstanceSessionClient>&& client) final { m_client = WTF::move(client); }
++    void clearClient() final { m_client = nullptr; }
++
++    void requestLicense(LicenseType, KeyGroupingStrategy, const String& initDataType, Ref<SharedBuffer>&& initData, LicenseCallback&&) final;
++    void updateLicense(const String& sessionId, LicenseType, Ref<SharedBuffer>&& response, LicenseUpdateCallback&&) final;
++    void loadSession(LicenseType, const String& sessionId, const String& origin, LoadSessionCallback&&) final;
++    void closeSession(const String& sessionId, CloseSessionCallback&&) final;
++    void removeSessionData(const String& sessionId, LicenseType, RemoveSessionDataCallback&&) final;
++    void storeRecordOfKeyUsage(const String&) final;
++
++private:
++    WeakPtr<CDMInstanceSessionClient> m_client;
++    std::unique_ptr<Nebula::Cdm::CdmSession> m_backend;
++    String m_sessionID;
++};
++
++} // namespace WebCore
++
++SPECIALIZE_TYPE_TRAITS_CDM_INSTANCE(WebCore::CDMInstanceNebula, WebCore::CDMInstance::ImplementationType::Nebula);
++
++#endif // ENABLE(ENCRYPTED_MEDIA)
+diff --git a/Source/WebKit/UIProcess/API/C/WKPage.cpp b/Source/WebKit/UIProcess/API/C/WKPage.cpp
+index 0c9c17200a7..4e33161c836 100644
+--- a/Source/WebKit/UIProcess/API/C/WKPage.cpp
++++ b/Source/WebKit/UIProcess/API/C/WKPage.cpp
+@@ -1196,13 +1196,19 @@ void WKPageSetFullScreenClientForTesting(WKPageRef pageRef, const WKPageFullScre
+         }
+ 
+     private:
+-        void closeFullScreenManager() override { }
+-        bool isFullScreen() override { return false; }
++        bool m_fullscreen { false };
++        void closeFullScreenManager() override
++        {
++            if (std::exchange(m_fullscreen, false) && m_client.exitFullScreen && page())
++                m_client.exitFullScreen(toAPI(protect(page()).get()), m_client.base.clientInfo);
++        }
++        bool isFullScreen() override { return m_fullscreen; }
+ 
+         void enterFullScreen(WebCore::FloatSize, CompletionHandler<void(bool)>&& completionHandler) override
+         {
+             if (!m_client.willEnterFullScreen)
+                 return completionHandler(false);
++            m_fullscreen = true;
+             m_client.willEnterFullScreen(toAPI(protect(page()).get()), toAPI(API::CompletionListener::create([completionHandler = WTF::move(completionHandler)] (WKTypeRef) mutable {
+                 completionHandler(true);
+             }).ptr()), m_client.base.clientInfo);
+@@ -1218,6 +1224,7 @@ void WKPageSetFullScreenClientForTesting(WKPageRef pageRef, const WKPageFullScre
+ 
+         void exitFullScreen(CompletionHandler<void()>&& completionHandler) override
+         {
++            m_fullscreen = false;
+             if (!m_client.exitFullScreen)
+                 return completionHandler();
+             m_client.exitFullScreen(toAPI(protect(page()).get()), m_client.base.clientInfo);
+@@ -2294,7 +2301,7 @@ void WKPageSetPageUIClient(WKPageRef pageRef, const WKPageUIClientBase* wkClient
+         void decidePolicyForMediaKeySystemPermissionRequest(WebPageProxy& page, API::SecurityOrigin& origin, const String& keySystem, CompletionHandler<void(bool)>&& completionHandler) final
+         {
+             if (!m_client.decidePolicyForMediaKeySystemPermissionRequest) {
+-                completionHandler(false);
++                page.requestMediaKeySystemPermissionByDefaultAction(origin.securityOrigin(), WTF::move(completionHandler));
+                 return;
+             }
+ 
+@@ -2814,7 +2821,7 @@ void WKPageEvaluateJavaScriptInFrame(WKPageRef pageRef, WKFrameInfoRef frame, WK
+     });
+ }
+ 
+-static void callAsyncJavaScript(bool withUserGesture, WKPageRef page, WKStringRef script, WKDictionaryRef arguments, WKFrameInfoRef frame, void* context, WKPageEvaluateJavaScriptFunction callback)
++static void callAsyncJavaScript(bool withUserGesture, WKPageRef page, WKStringRef script, WKDictionaryRef arguments, WKFrameInfoRef frame, void* context, WKPageEvaluateJavaScriptFunction callback, API::ContentWorld& world = API::ContentWorld::pageContentWorldSingleton())
+ {
+     auto extractArguments = [] (API::Dictionary* dictionary) -> std::optional<Vector<std::pair<String, JavaScriptEvaluationResult>>> {
+         if (!dictionary)
+@@ -2843,7 +2850,7 @@ static void callAsyncJavaScript(bool withUserGesture, WKPageRef page, WKStringRe
+         extractArguments(protect(toImpl(arguments)).get()),
+         withUserGesture ? WebCore::ForceUserGesture::Yes : WebCore::ForceUserGesture::No,
+         RemoveTransientActivation::Yes
+-    }, frameID, API::ContentWorld::pageContentWorldSingleton(), !!callback, [context, callback] (auto&& result) {
++    }, frameID, world, !!callback, [context, callback] (auto&& result) {
+         if (!callback)
+             return;
+         if (result)
+@@ -2853,6 +2860,18 @@ static void callAsyncJavaScript(bool withUserGesture, WKPageRef page, WKStringRe
+     });
+ }
+ 
++void WKPageCallAsyncJavaScriptInWorld(WKPageRef page, WKStringRef script, WKDictionaryRef arguments, WKStringRef worldName, void* context, WKPageEvaluateJavaScriptFunction callback)
++{
++    auto name = toWTFString(worldName);
++    if (name.isEmpty()) {
++        if (callback)
++            callback(nullptr, nullptr, context);
++        return;
++    }
++    Ref world = API::ContentWorld::sharedWorldWithName(name);
++    callAsyncJavaScript(false, page, script, arguments, nullptr, context, callback, world.get());
++}
++
+ void WKPageCallAsyncJavaScript(WKPageRef page, WKStringRef script, WKDictionaryRef arguments, WKFrameInfoRef frame, void* context, WKPageEvaluateJavaScriptFunction callback)
+ {
+     callAsyncJavaScript(true, page, script, arguments, frame, context, callback);

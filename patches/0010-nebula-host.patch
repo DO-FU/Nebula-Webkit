@@ -1,0 +1,89 @@
+diff --git a/Source/WebKit/UIProcess/Launcher/win/ProcessLauncherWin.cpp b/Source/WebKit/UIProcess/Launcher/win/ProcessLauncherWin.cpp
+index 3bd5a205b6d..07c39697e0c 100644
+--- a/Source/WebKit/UIProcess/Launcher/win/ProcessLauncherWin.cpp
++++ b/Source/WebKit/UIProcess/Launcher/win/ProcessLauncherWin.cpp
+@@ -28,13 +28,49 @@
+ #include "ProcessLauncher.h"
+ 
+ #include "Connection.h"
++#include "WebProcessMain.h"
++#include "NetworkProcessMain.h"
++#if ENABLE(GPU_PROCESS)
++#include "GPUProcessMain.h"
++#endif
+ #include "IPCUtilities.h"
++#include <charconv>
+ #include <shlwapi.h>
+ #include <wtf/RunLoop.h>
+ #include <wtf/text/StringBuilder.h>
+ 
+ namespace WebKit {
+ 
++// Opt in per UI process. Standalone SDK clients keep the stock helpers.
++static bool useNebulaHost;
++extern "C" __declspec(dllexport) void NebulaEnableBrowserHost()
++{
++    useNebulaHost = true;
++}
++
++extern "C" __declspec(dllexport) int NebulaRunChild(int argc, char** argv)
++{
++    if (argc < 8 || strcmp(argv[1], "--nebula-child") || strcmp(argv[2], "-type")
++        || strcmp(argv[4], "-processIdentifier") || strcmp(argv[6], "-clientIdentifier"))
++        return 2;
++    int type = -1;
++    auto result = std::from_chars(argv[3], argv[3] + strlen(argv[3]), type);
++    if (result.ec != std::errc() || *result.ptr)
++        return 2;
++    switch (type) {
++    case static_cast<int>(ProcessLauncher::ProcessType::Web):
++        return WebProcessMain(argc, argv);
++    case static_cast<int>(ProcessLauncher::ProcessType::Network):
++        return NetworkProcessMain(argc, argv);
++#if ENABLE(GPU_PROCESS)
++    case static_cast<int>(ProcessLauncher::ProcessType::GPU):
++        return GPUProcessMain(argc, argv);
++#endif
++    default:
++        return 2;
++    }
++}
++
+ static LPCWSTR processName(ProcessLauncher::ProcessType processType)
+ {
+     switch (processType) {
+@@ -62,25 +98,22 @@ void ProcessLauncher::launchProcess()
+     // Ensure that the child process inherits the client identifier.
+     ::SetHandleInformation(clientIdentifier, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+ 
+-    // To get the full file path to WebKit2WebProcess.exe, we fild the location of WebKit2.dll,
+-    // remove the last path component.
+-    HMODULE webKitModule = ::GetModuleHandle(L"WebKit2.dll");
+-    ASSERT(webKitModule);
+-    if (!webKitModule)
+-        return;
+-
+     WCHAR pathStr[MAX_PATH];
+-    if (!::GetModuleFileName(webKitModule, pathStr, std::size(pathStr)))
+-        return;
+-
+-    ::PathRemoveFileSpec(pathStr);
+-    if (!::PathAppend(pathStr, processName(m_launchOptions.processType)))
++    HMODULE module = useNebulaHost ? nullptr : ::GetModuleHandleW(L"WebKit2.dll");
++    auto length = ::GetModuleFileNameW(module, pathStr, std::size(pathStr));
++    if ((!useNebulaHost && !module) || !length || length >= std::size(pathStr)
++        || (!useNebulaHost && (!::PathRemoveFileSpecW(pathStr) || !::PathAppendW(pathStr, processName(m_launchOptions.processType))))) {
++        ::CloseHandle(clientIdentifier);
++        ::CloseHandle(serverIdentifier);
+         return;
++    }
+ 
+     StringBuilder commandLineBuilder;
+     commandLineBuilder.append("\""_s);
+     commandLineBuilder.append(String(pathStr));
+     commandLineBuilder.append("\""_s);
++    if (useNebulaHost)
++        commandLineBuilder.append(" --nebula-child"_s);
+     commandLineBuilder.append(" -type "_s);
+     commandLineBuilder.append(String::number(static_cast<int>(m_launchOptions.processType)));
+     commandLineBuilder.append(" -processIdentifier "_s);

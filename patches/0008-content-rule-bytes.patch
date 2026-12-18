@@ -1,0 +1,27 @@
+diff --git a/Source/WebKit/UIProcess/API/APIContentRuleListStore.cpp b/Source/WebKit/UIProcess/API/APIContentRuleListStore.cpp
+index 434b7d6c938..df9fee06ecc 100644
+--- a/Source/WebKit/UIProcess/API/APIContentRuleListStore.cpp
++++ b/Source/WebKit/UIProcess/API/APIContentRuleListStore.cpp
+@@ -104,6 +104,13 @@ Ref<ContentRuleListStore> ContentRuleListStore::storeWithPath(const WTF::String&
+     return adoptRef(*new ContentRuleListStore(storePath));
+ }
+ 
++#if PLATFORM(WIN)
++WTF::String ContentRuleListStore::defaultStorePath()
++{
++    return FileSystem::pathByAppendingComponent(FileSystem::localUserSpecificStorageDirectory(), "ContentRuleLists"_s);
++}
++#endif
++
+ ContentRuleListStore::ContentRuleListStore()
+     : ContentRuleListStore(defaultStorePath())
+ {
+@@ -338,7 +345,7 @@ static std::expected<MappedData, std::error_code> compiledToFile(WTF::String&& j
+             writeToFile(sourceJSON.is8Bit());
+             m_sourceWritten += sizeof(bool);
+             if (sourceJSON.is8Bit()) {
+-                writeToFile(WebKit::NetworkCache::Data(sourceJSON.span8()));
++                writeToFile(WebKit::NetworkCache::Data(asBytes(sourceJSON.span8())));
+                 m_sourceWritten += sourceJSON.length();
+             } else {
+                 writeToFile(WebKit::NetworkCache::Data(asBytes(sourceJSON.span16())));

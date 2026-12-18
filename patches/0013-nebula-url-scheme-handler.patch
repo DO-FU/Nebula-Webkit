@@ -1,0 +1,407 @@
+diff --git a/Source/WebKit/Shared/API/c/WKBase.h b/Source/WebKit/Shared/API/c/WKBase.h
+index f3f003c912b..d088e45277c 100644
+--- a/Source/WebKit/Shared/API/c/WKBase.h
++++ b/Source/WebKit/Shared/API/c/WKBase.h
+@@ -134,6 +134,7 @@ typedef const struct OpaqueWKPageRunJavaScriptPromptResultListener* WKPageRunJav
+ typedef const struct OpaqueWKPageRequestStorageAccessConfirmResultListener* WKPageRequestStorageAccessConfirmResultListenerRef;
+ typedef const struct OpaqueWKScriptMessage* WKScriptMessageRef;
+ typedef const struct OpaqueWKSessionState* WKSessionStateRef;
++typedef const struct OpaqueWKURLSchemeTask* WKURLSchemeTaskRef;
+ typedef const struct OpaqueWKUserContentController* WKUserContentControllerRef;
+ typedef const struct OpaqueWKUserContentExtensionStore* WKUserContentExtensionStoreRef;
+ typedef const struct OpaqueWKUserContentFilter* WKUserContentFilterRef;
+diff --git a/Source/WebKit/Sources.txt b/Source/WebKit/Sources.txt
+index b89414564fd..502bd9a8a8e 100644
+--- a/Source/WebKit/Sources.txt
++++ b/Source/WebKit/Sources.txt
+@@ -515,6 +515,7 @@ UIProcess/API/C/WKUserContentControllerRef.cpp
+ UIProcess/API/C/WKUserContentExtensionStoreRef.cpp
+ UIProcess/API/C/WKUserMediaPermissionRequest.cpp
+ UIProcess/API/C/WKUserScriptRef.cpp
++UIProcess/API/C/WKURLSchemeHandlerRef.cpp
+ UIProcess/API/C/WKWebsiteDataStoreConfigurationRef.cpp
+ UIProcess/API/C/WKWebsiteDataStoreRef.cpp
+ UIProcess/API/C/WKWebsitePolicies.cpp
+diff --git a/Source/WebKit/UIProcess/API/C/WKAPICast.h b/Source/WebKit/UIProcess/API/C/WKAPICast.h
+index 89a177458ee..d58d36eb1dd 100644
+--- a/Source/WebKit/UIProcess/API/C/WKAPICast.h
++++ b/Source/WebKit/UIProcess/API/C/WKAPICast.h
+@@ -108,6 +108,7 @@ class WebPageProxy;
+ class WebPreferences;
+ class WebProcessPool;
+ class WebProtectionSpace;
++class WebURLSchemeTask;
+ class WebUserContentControllerProxy;
+ class WebsiteDataStore;
+ class WebsiteDataStoreConfiguration;
+@@ -157,6 +158,7 @@ WK_ADD_API_MAPPING(WKPreferencesRef, WebPreferences)
+ WK_ADD_API_MAPPING(WKProtectionSpaceRef, WebProtectionSpace)
+ WK_ADD_API_MAPPING(WKScriptMessageRef, API::ScriptMessage)
+ WK_ADD_API_MAPPING(WKSessionStateRef, API::SessionState)
++WK_ADD_API_MAPPING(WKURLSchemeTaskRef, WebURLSchemeTask)
+ WK_ADD_API_MAPPING(WKUserContentControllerRef, WebUserContentControllerProxy)
+ WK_ADD_API_MAPPING(WKUserContentExtensionStoreRef, API::ContentRuleListStore)
+ WK_ADD_API_MAPPING(WKUserContentFilterRef, API::ContentRuleList)
+diff --git a/Source/WebKit/UIProcess/API/C/WKContext.cpp b/Source/WebKit/UIProcess/API/C/WKContext.cpp
+index d9ceb4ac875..1d386e392be 100644
+--- a/Source/WebKit/UIProcess/API/C/WKContext.cpp
++++ b/Source/WebKit/UIProcess/API/C/WKContext.cpp
+@@ -343,6 +343,11 @@ void WKContextRegisterURLSchemeAsSecure(WKContextRef contextRef, WKStringRef url
+     protect(WebKit::toImpl(contextRef))->registerURLSchemeAsSecure(protect(WebKit::toImpl(urlScheme))->string());
+ }
+ 
++void WKContextRegisterURLSchemeAsCORSEnabled(WKContextRef contextRef, WKStringRef urlScheme)
++{
++    protect(WebKit::toImpl(contextRef))->registerURLSchemeAsCORSEnabled(protect(WebKit::toImpl(urlScheme))->string());
++}
++
+ void WKContextRegisterURLSchemeAsBypassingContentSecurityPolicy(WKContextRef contextRef, WKStringRef urlScheme)
+ {
+     protect(WebKit::toImpl(contextRef))->registerURLSchemeAsBypassingContentSecurityPolicy(protect(WebKit::toImpl(urlScheme))->string());
+diff --git a/Source/WebKit/UIProcess/API/C/WKContextPrivate.h b/Source/WebKit/UIProcess/API/C/WKContextPrivate.h
+index 703ddce3dd4..118c34069d8 100644
+--- a/Source/WebKit/UIProcess/API/C/WKContextPrivate.h
++++ b/Source/WebKit/UIProcess/API/C/WKContextPrivate.h
+@@ -52,6 +52,8 @@ WK_EXPORT void WKContextSetDisableFontSubpixelAntialiasingForTesting(WKContextRe
+ 
+ WK_EXPORT void WKContextRegisterURLSchemeAsSecure(WKContextRef context, WKStringRef urlScheme);
+ 
++WK_EXPORT void WKContextRegisterURLSchemeAsCORSEnabled(WKContextRef context, WKStringRef urlScheme);
++
+ WK_EXPORT void WKContextRegisterURLSchemeAsBypassingContentSecurityPolicy(WKContextRef context, WKStringRef urlScheme);
+ 
+ WK_EXPORT void WKContextRegisterURLSchemeAsCachePartitioned(WKContextRef context, WKStringRef urlScheme);
+diff --git a/Source/WebKit/UIProcess/API/C/WKURLSchemeHandlerRef.cpp b/Source/WebKit/UIProcess/API/C/WKURLSchemeHandlerRef.cpp
+new file mode 100644
+index 00000000000..b59756c2d9f
+--- /dev/null
++++ b/Source/WebKit/UIProcess/API/C/WKURLSchemeHandlerRef.cpp
+@@ -0,0 +1,214 @@
++/*
++ * Copyright (C) 2026 Nebula-WebKit / OrionCE Contributors. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
++ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#include "config.h"
++#include "WKURLSchemeHandlerRef.h"
++
++#include "APIData.h"
++#include "APIDictionary.h"
++#include "APIFrameInfo.h"
++#include "APIPageConfiguration.h"
++#include "APIString.h"
++#include "WKAPICast.h"
++#include "WKSharedAPICast.h"
++#include "WebPageProxy.h"
++#include "WebURLSchemeHandler.h"
++#include "WebURLSchemeTask.h"
++#include <WebCore/FormData.h>
++#include <WebCore/HTTPHeaderMap.h>
++#include <WebCore/ResourceError.h>
++#include <WebCore/ResourceRequest.h>
++#include <WebCore/ResourceResponse.h>
++#include <WebCore/SharedBuffer.h>
++#include <span>
++
++namespace {
++
++class CAPIURLSchemeHandler final : public WebKit::WebURLSchemeHandler {
++public:
++    static Ref<CAPIURLSchemeHandler> create(
++        WKURLSchemeHandlerStartCallback startCallback,
++        WKURLSchemeHandlerStopCallback stopCallback,
++        const void* context)
++    {
++        return adoptRef(*new CAPIURLSchemeHandler(startCallback, stopCallback, context));
++    }
++
++private:
++    CAPIURLSchemeHandler(
++        WKURLSchemeHandlerStartCallback startCallback,
++        WKURLSchemeHandlerStopCallback stopCallback,
++        const void* context)
++        : m_startCallback(startCallback)
++        , m_stopCallback(stopCallback)
++        , m_context(context)
++    {
++    }
++
++    bool isAPIHandler() override { return true; }
++
++    void platformStartTask(WebKit::WebPageProxy&, WebKit::WebURLSchemeTask& task) override
++    {
++        if (m_startCallback)
++            m_startCallback(nullptr, WebKit::toAPI(&task), m_context);
++    }
++
++    void platformStopTask(WebKit::WebPageProxy&, WebKit::WebURLSchemeTask& task) override
++    {
++        if (m_stopCallback)
++            m_stopCallback(nullptr, WebKit::toAPI(&task), m_context);
++    }
++
++    WKURLSchemeHandlerStartCallback m_startCallback;
++    WKURLSchemeHandlerStopCallback m_stopCallback;
++    const void* m_context;
++};
++
++} // namespace
++
++void WKPageConfigurationSetURLSchemeHandlerForURLScheme(
++    WKPageConfigurationRef pageConfiguration,
++    WKStringRef urlScheme,
++    WKURLSchemeHandlerStartCallback startCallback,
++    WKURLSchemeHandlerStopCallback stopCallback,
++    const void* context)
++{
++    if (!pageConfiguration || !urlScheme || !startCallback)
++        return;
++    protect(WebKit::toImpl(pageConfiguration))->setURLSchemeHandlerForURLScheme(
++        CAPIURLSchemeHandler::create(startCallback, stopCallback, context),
++        WebKit::toWTFString(urlScheme));
++}
++
++WKURLRef WKURLSchemeTaskCopyRequestURL(WKURLSchemeTaskRef task)
++{
++    if (!task)
++        return nullptr;
++    return WebKit::toCopiedURLAPI(protect(WebKit::toImpl(task))->request().url());
++}
++
++WKStringRef WKURLSchemeTaskCopyRequestMethod(WKURLSchemeTaskRef task)
++{
++    if (!task)
++        return nullptr;
++    return WebKit::toCopiedAPI(protect(WebKit::toImpl(task))->request().httpMethod());
++}
++
++WKPageRef WKURLSchemeTaskGetPage(WKURLSchemeTaskRef task)
++{
++    if (!task)
++        return nullptr;
++    return WebKit::toAPI(protect(WebKit::toImpl(task))->frameInfo().page());
++}
++
++WKDictionaryRef WKURLSchemeTaskCopyRequestHTTPHeaders(WKURLSchemeTaskRef task)
++{
++    if (!task)
++        return nullptr;
++    API::Dictionary::MapType map;
++    for (const auto& header : protect(WebKit::toImpl(task))->request().httpHeaderFields())
++        map.set(header.key, API::String::create(header.value));
++    return WebKit::toAPILeakingRef(API::Dictionary::create(WTF::move(map)));
++}
++
++WKDataRef WKURLSchemeTaskCopyRequestHTTPBody(WKURLSchemeTaskRef task)
++{
++    if (!task)
++        return nullptr;
++    RefPtr body = protect(WebKit::toImpl(task))->request().httpBody();
++    if (!body || body->isEmpty())
++        return nullptr;
++    auto flattened = body->flatten();
++    return WebKit::toAPILeakingRef(API::Data::create(flattened.span()));
++}
++
++void WKURLSchemeTaskDidReceiveResponse(
++    WKURLSchemeTaskRef task,
++    int statusCode,
++    WKStringRef mimeType,
++    uint64_t expectedContentLength)
++{
++    WKURLSchemeTaskDidReceiveResponseWithHeaders(task, statusCode, nullptr, mimeType, expectedContentLength, nullptr);
++}
++
++void WKURLSchemeTaskDidReceiveResponseWithHeaders(
++    WKURLSchemeTaskRef task,
++    int statusCode,
++    WKStringRef reasonPhrase,
++    WKStringRef mimeType,
++    uint64_t expectedContentLength,
++    WKDictionaryRef headers)
++{
++    if (!task)
++        return;
++    Ref protectedTask = *WebKit::toImpl(task);
++    auto requestURL = protectedTask->request().url();
++    WebCore::ResourceResponse response {
++        WTF::move(requestURL),
++        mimeType ? WebKit::toWTFString(mimeType) : String(),
++        static_cast<long long>(expectedContentLength),
++        String()
++    };
++    response.setHTTPStatusCode(statusCode);
++    if (reasonPhrase)
++        response.setHTTPStatusText(WebKit::toWTFString(reasonPhrase));
++    if (headers) {
++        Ref dict = *WebKit::toImpl(headers);
++        for (const auto& [key, val] : dict->map()) {
++            if (val && val->type() == API::Object::Type::String)
++                response.setHTTPHeaderField(key, static_cast<const API::String&>(*val).string());
++        }
++    }
++    protectedTask->didReceiveResponse(WTF::move(response));
++}
++
++void WKURLSchemeTaskDidReceiveData(WKURLSchemeTaskRef task, const void* bytes, size_t length)
++{
++    if (!task || !bytes || !length)
++        return;
++    std::span<const uint8_t> dataSpan(static_cast<const uint8_t*>(bytes), length);
++    protect(WebKit::toImpl(task))->didReceiveData(WebCore::SharedBuffer::create(dataSpan));
++}
++
++void WKURLSchemeTaskDidFinish(WKURLSchemeTaskRef task)
++{
++    if (!task)
++        return;
++    protect(WebKit::toImpl(task))->didComplete({ });
++}
++
++void WKURLSchemeTaskDidFailWithError(WKURLSchemeTaskRef task, WKStringRef errorDescription)
++{
++    if (!task)
++        return;
++    Ref protectedTask = *WebKit::toImpl(task);
++    auto requestURL = protectedTask->request().url();
++    protectedTask->didComplete(WebCore::ResourceError {
++        "NebulaScheme"_s,
++        -1,
++        requestURL,
++        errorDescription ? WebKit::toWTFString(errorDescription) : "URL scheme task failed"_s
++    });
++}
+diff --git a/Source/WebKit/UIProcess/API/C/WKURLSchemeHandlerRef.h b/Source/WebKit/UIProcess/API/C/WKURLSchemeHandlerRef.h
+new file mode 100644
+index 00000000000..049e5155af8
+--- /dev/null
++++ b/Source/WebKit/UIProcess/API/C/WKURLSchemeHandlerRef.h
+@@ -0,0 +1,77 @@
++/*
++ * Copyright (C) 2026 Nebula-WebKit / OrionCE Contributors. All rights reserved.
++ *
++ * Redistribution and use in source and binary forms, with or without
++ * modification, are permitted provided that the following conditions
++ * are met:
++ * 1. Redistributions of source code must retain the above copyright
++ *    notice, this list of conditions and the following disclaimer.
++ * 2. Redistributions in binary form must reproduce the above copyright
++ *    notice, this list of conditions and the following disclaimer in the
++ *    documentation and/or other materials provided with the distribution.
++ *
++ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
++ * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
++ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
++ * ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE
++ * LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
++ * CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
++ * SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
++ * INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
++ * CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
++ * ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF
++ * THE POSSIBILITY OF SUCH DAMAGE.
++ */
++
++#ifndef WKURLSchemeHandlerRef_h
++#define WKURLSchemeHandlerRef_h
++
++#include <WebKit/WKBase.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#define WK_HAVE_URL_SCHEME_TASK_REQUEST_DETAILS 1
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++typedef void (*WKURLSchemeHandlerStartCallback)(WKPageConfigurationRef pageConfiguration, WKURLSchemeTaskRef task, const void* context);
++typedef void (*WKURLSchemeHandlerStopCallback)(WKPageConfigurationRef pageConfiguration, WKURLSchemeTaskRef task, const void* context);
++
++WK_EXPORT void WKPageConfigurationSetURLSchemeHandlerForURLScheme(
++    WKPageConfigurationRef pageConfiguration,
++    WKStringRef urlScheme,
++    WKURLSchemeHandlerStartCallback startCallback,
++    WKURLSchemeHandlerStopCallback stopCallback,
++    const void* context);
++
++WK_EXPORT WKURLRef WKURLSchemeTaskCopyRequestURL(WKURLSchemeTaskRef task);
++WK_EXPORT WKStringRef WKURLSchemeTaskCopyRequestMethod(WKURLSchemeTaskRef task);
++WK_EXPORT WKPageRef WKURLSchemeTaskGetPage(WKURLSchemeTaskRef task);
++WK_EXPORT WKDictionaryRef WKURLSchemeTaskCopyRequestHTTPHeaders(WKURLSchemeTaskRef task);
++WK_EXPORT WKDataRef WKURLSchemeTaskCopyRequestHTTPBody(WKURLSchemeTaskRef task);
++
++WK_EXPORT void WKURLSchemeTaskDidReceiveResponse(
++    WKURLSchemeTaskRef task,
++    int statusCode,
++    WKStringRef mimeType,
++    uint64_t expectedContentLength);
++
++WK_EXPORT void WKURLSchemeTaskDidReceiveResponseWithHeaders(
++    WKURLSchemeTaskRef task,
++    int statusCode,
++    WKStringRef reasonPhrase,
++    WKStringRef mimeType,
++    uint64_t expectedContentLength,
++    WKDictionaryRef headers);
++
++WK_EXPORT void WKURLSchemeTaskDidReceiveData(WKURLSchemeTaskRef task, const void* bytes, size_t length);
++WK_EXPORT void WKURLSchemeTaskDidFinish(WKURLSchemeTaskRef task);
++WK_EXPORT void WKURLSchemeTaskDidFailWithError(WKURLSchemeTaskRef task, WKStringRef errorDescription);
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* WKURLSchemeHandlerRef_h */
+diff --git a/Source/WebKit/UIProcess/WebURLSchemeTask.h b/Source/WebKit/UIProcess/WebURLSchemeTask.h
+index 99c1e205bdd..1ebf699df8a 100644
+--- a/Source/WebKit/UIProcess/WebURLSchemeTask.h
++++ b/Source/WebKit/UIProcess/WebURLSchemeTask.h
+@@ -122,3 +122,7 @@ private:
+ };
+ 
+ } // namespace WebKit
++
++SPECIALIZE_TYPE_TRAITS_BEGIN(WebKit::WebURLSchemeTask)
++static bool isType(const API::Object& object) { return object.type() == API::Object::Type::URLSchemeTask; }
++SPECIALIZE_TYPE_TRAITS_END()
+diff --git a/Source/WebKit/UIProcess/win/WebView.cpp b/Source/WebKit/UIProcess/win/WebView.cpp
+index 2957c75dea7..3ef37653349 100644
+--- a/Source/WebKit/UIProcess/win/WebView.cpp
++++ b/Source/WebKit/UIProcess/win/WebView.cpp
+@@ -242,9 +242,14 @@ WebView::WebView(RECT rect, const API::PageConfiguration& configuration, HWND pa
+     Ref pageConfiguration = configuration.copy();
+     pageConfiguration->preferences().setAllowTestOnlyIPC(pageConfiguration->allowTestOnlyIPC());
+     WebProcessPool& processPool = pageConfiguration->processPool();
++    Vector<std::pair<WTF::String, Ref<WebURLSchemeHandler>>> urlSchemeHandlers;
++    for (auto& [scheme, handler] : pageConfiguration->urlSchemeHandlers())
++        urlSchemeHandlers.append({ scheme, handler.copyRef() });
+     lazyInitialize(m_page, processPool.createWebPage(*m_pageClient, WTF::move(pageConfiguration)));
+ 
+     auto& configurationFromPage = m_page->configuration();
++    for (auto& [scheme, handler] : urlSchemeHandlers)
++        m_page->setURLSchemeHandlerForScheme(WTF::move(handler), scheme);
+     m_page->initializeWebPage(configurationFromPage.openedSite(), configurationFromPage.initialSandboxFlags(), configurationFromPage.initialReferrerPolicy());
+ 
+     m_page->setIntrinsicDeviceScaleFactor(deviceScaleFactorForWindow(m_window));

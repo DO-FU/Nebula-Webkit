@@ -1,0 +1,131 @@
+diff --git a/Source/WebCore/Modules/mediasource/MediaSource.cpp b/Source/WebCore/Modules/mediasource/MediaSource.cpp
+index c7562092034..e825e4b09c3 100644
+--- a/Source/WebCore/Modules/mediasource/MediaSource.cpp
++++ b/Source/WebCore/Modules/mediasource/MediaSource.cpp
+@@ -806,7 +806,7 @@ void MediaSource::removeSourceBufferWithOptionalDestruction(SourceBuffer& buffer
+             bool removedEnabledAudioTrack = false;
+ 
+             // 5.3 For each AudioTrack object in the SourceBuffer audioTracks list, run the following steps:
+-            for (ssize_t index = audioTracks->length() - 1; index >= 0; index--) {
++            for (auto index = audioTracks->length(); index-- > 0;) {
+                 Ref track = audioTracks->item(index);
+ 
+                 if (withDestruction) {
+@@ -861,7 +861,7 @@ void MediaSource::removeSourceBufferWithOptionalDestruction(SourceBuffer& buffer
+             bool removedSelectedVideoTrack = false;
+ 
+             // 7.3 For each VideoTrack object in the SourceBuffer videoTracks list, run the following steps:
+-            for (ssize_t index = videoTracks->length() - 1; index >= 0; index--) {
++            for (auto index = videoTracks->length(); index-- > 0;) {
+                 Ref track = videoTracks->item(index);
+ 
+                 if (withDestruction) {
+@@ -916,7 +916,7 @@ void MediaSource::removeSourceBufferWithOptionalDestruction(SourceBuffer& buffer
+             bool removedEnabledTextTrack = false;
+ 
+             // 9.3 For each TextTrack object in the SourceBuffer textTracks list, run the following steps:
+-            for (ssize_t index = textTracks->length() - 1; index >= 0; index--) {
++            for (auto index = textTracks->length(); index-- > 0;) {
+                 Ref track = *textTracks->item(index);
+ 
+                 if (withDestruction) {
+diff --git a/Source/WebCore/PlatformWin.cmake b/Source/WebCore/PlatformWin.cmake
+index 28abcb91d74..cb591ca56aa 100644
+--- a/Source/WebCore/PlatformWin.cmake
++++ b/Source/WebCore/PlatformWin.cmake
+@@ -245,3 +245,13 @@ endif ()
+ if (USE_SKIA)
+     list(APPEND WebCore_PRIVATE_LIBRARIES ${SHARPYUV_LIBS})
+ endif ()
++
++if (ENABLE_VIDEO AND USE_MEDIA_FOUNDATION AND ENABLE_MEDIA_SOURCE)
++    set(NEBULA_MEDIA_DIR "${CMAKE_SOURCE_DIR}/../media")
++    add_library(NebulaMedia STATIC "${NEBULA_MEDIA_DIR}/NebulaBridge.cpp")
++    target_compile_options(NebulaMedia PRIVATE /EHsc /bigobj /clang:-fexceptions)
++    target_link_libraries(NebulaMedia PUBLIC windowsapp d3d11)
++    list(APPEND WebCore_PRIVATE_INCLUDE_DIRECTORIES "${NEBULA_MEDIA_DIR}")
++    list(APPEND WebCore_SOURCES platform/graphics/win/MediaPlayerNebula.cpp)
++    list(APPEND WebCore_LIBRARIES NebulaMedia)
++endif()
+diff --git a/Source/WebCore/platform/graphics/MediaPlayer.cpp b/Source/WebCore/platform/graphics/MediaPlayer.cpp
+index d0636a80e2b..1865ed3d26e 100644
+--- a/Source/WebCore/platform/graphics/MediaPlayer.cpp
++++ b/Source/WebCore/platform/graphics/MediaPlayer.cpp
+@@ -352,6 +352,10 @@ static void buildMediaEnginesVector() WTF_REQUIRES_LOCK(mediaEngineVectorLock)
+ 
+ #if USE(MEDIA_FOUNDATION)
+     MediaPlayerPrivateMediaFoundation::registerMediaEngine(addMediaEngine);
++#if ENABLE(MEDIA_SOURCE)
++    extern void registerNebulaEngine(MediaEngineRegistrar);
++    registerNebulaEngine(addMediaEngine);
++#endif
+ #endif
+ 
+ #if USE(EXTERNAL_HOLEPUNCH)
+diff --git a/Source/WebCore/platform/graphics/MediaPlayer.h b/Source/WebCore/platform/graphics/MediaPlayer.h
+index eb105aa8d1c..2ff5064fca2 100644
+--- a/Source/WebCore/platform/graphics/MediaPlayer.h
++++ b/Source/WebCore/platform/graphics/MediaPlayer.h
+@@ -165,6 +165,7 @@ struct SeekTarget {
+ };
+ 
+ enum class MediaPlayerType {
++    Nebula,
+     Null,
+     Mock,
+     MockMSE,
+diff --git a/Source/WebCore/platform/graphics/MediaPlayerEnums.h b/Source/WebCore/platform/graphics/MediaPlayerEnums.h
+index dc73d2c3032..a535ecaf060 100644
+--- a/Source/WebCore/platform/graphics/MediaPlayerEnums.h
++++ b/Source/WebCore/platform/graphics/MediaPlayerEnums.h
+@@ -189,6 +189,7 @@ enum class MediaPlayerScope : uint8_t {
+ };
+ 
+ enum class MediaPlatformType {
++    Nebula,
+     Mock,
+     AVFObjC,
+     GStreamer,
+diff --git a/Source/WebCore/platform/graphics/MediaSourcePrivate.h b/Source/WebCore/platform/graphics/MediaSourcePrivate.h
+index 46d216769ad..1ffd9320ba3 100644
+--- a/Source/WebCore/platform/graphics/MediaSourcePrivate.h
++++ b/Source/WebCore/platform/graphics/MediaSourcePrivate.h
+@@ -108,7 +108,7 @@ public:
+     // MediaSource readyState is "ended". Used by both MediaSource (main) on
+     // readyState/dirty triggers and MediaSourcePrivate (dispatcher) when track
+     // ranges change so a single algorithm produces the value.
+-    WEBCORE_EXPORT static PlatformTimeRanges computeBufferedRanges(const Vector<PlatformTimeRanges>& activeRanges, bool ended);
++    static PlatformTimeRanges computeBufferedRanges(const Vector<PlatformTimeRanges>& activeRanges, bool ended);
+ 
+     NODELETE MediaPlayer::ReadyState mediaPlayerReadyState() const;
+     void setMediaPlayerReadyState(MediaPlayer::ReadyState);
+diff --git a/Source/WebCore/platform/graphics/SourceBufferPrivate.h b/Source/WebCore/platform/graphics/SourceBufferPrivate.h
+index f2387f493f3..5bf9a53083b 100644
+--- a/Source/WebCore/platform/graphics/SourceBufferPrivate.h
++++ b/Source/WebCore/platform/graphics/SourceBufferPrivate.h
+@@ -107,7 +107,7 @@ public:
+     void setGroupStartTimestamp(const MediaTime&);
+     void setGroupStartTimestampToEndTimestamp();
+     void setShouldGenerateTimestamps(bool);
+-    Ref<MediaPromise> removeCodedFrames(const MediaTime& start, const MediaTime& end, const MediaTime& currentMediaTime);
++    virtual Ref<MediaPromise> removeCodedFrames(const MediaTime& start, const MediaTime& end, const MediaTime& currentMediaTime);
+     bool evictCodedFrames(uint64_t newDataSize, const MediaTime& currentTime);
+     void asyncEvictCodedFrames(uint64_t newDataSize, const MediaTime& currentTime);
+     WEBCORE_EXPORT virtual size_t platformEvictionThreshold() const;
+@@ -131,7 +131,7 @@ public:
+     NODELETE WEBCORE_EXPORT bool isBufferFullFor(uint64_t requiredSize) const;
+     NODELETE WEBCORE_EXPORT bool canAppend(uint64_t requiredSize) const;
+     NODELETE WEBCORE_EXPORT SourceBufferEvictionData evictionData() const;
+-    WEBCORE_EXPORT Vector<PlatformTimeRanges> trackBuffersRanges() const;
++    WEBCORE_EXPORT virtual Vector<PlatformTimeRanges> trackBuffersRanges() const;
+ 
+     // Implements the SourceBuffer.buffered getter algorithm:
+     // https://w3c.github.io/media-source/#dom-sourcebuffer-buffered
+diff --git a/Source/WebCore/platform/graphics/win/MediaPlayerNebula.cpp b/Source/WebCore/platform/graphics/win/MediaPlayerNebula.cpp
+new file mode 100644
+index 00000000000..9436ba8754a
+--- /dev/null
++++ b/Source/WebCore/platform/graphics/win/MediaPlayerNebula.cpp
+@@ -0,0 +1,2 @@
++#include "config.h"
++#include "NebulaWebCore.inc"

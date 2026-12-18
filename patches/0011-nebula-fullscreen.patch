@@ -1,0 +1,66 @@
+diff --git a/Source/WebKit/UIProcess/API/C/WKPage.cpp b/Source/WebKit/UIProcess/API/C/WKPage.cpp
+index 0c9c17200a7..3a89f9747be 100644
+--- a/Source/WebKit/UIProcess/API/C/WKPage.cpp
++++ b/Source/WebKit/UIProcess/API/C/WKPage.cpp
+@@ -1196,13 +1196,19 @@ void WKPageSetFullScreenClientForTesting(WKPageRef pageRef, const WKPageFullScre
+         }
+ 
+     private:
+-        void closeFullScreenManager() override { }
+-        bool isFullScreen() override { return false; }
++        bool m_fullscreen { false };
++        void closeFullScreenManager() override
++        {
++            if (std::exchange(m_fullscreen, false) && m_client.exitFullScreen && page())
++                m_client.exitFullScreen(toAPI(protect(page()).get()), m_client.base.clientInfo);
++        }
++        bool isFullScreen() override { return m_fullscreen; }
+ 
+         void enterFullScreen(WebCore::FloatSize, CompletionHandler<void(bool)>&& completionHandler) override
+         {
+             if (!m_client.willEnterFullScreen)
+                 return completionHandler(false);
++            m_fullscreen = true;
+             m_client.willEnterFullScreen(toAPI(protect(page()).get()), toAPI(API::CompletionListener::create([completionHandler = WTF::move(completionHandler)] (WKTypeRef) mutable {
+                 completionHandler(true);
+             }).ptr()), m_client.base.clientInfo);
+@@ -1218,6 +1224,7 @@ void WKPageSetFullScreenClientForTesting(WKPageRef pageRef, const WKPageFullScre
+ 
+         void exitFullScreen(CompletionHandler<void()>&& completionHandler) override
+         {
++            m_fullscreen = false;
+             if (!m_client.exitFullScreen)
+                 return completionHandler();
+             m_client.exitFullScreen(toAPI(protect(page()).get()), m_client.base.clientInfo);
+diff --git a/Source/WebKit/UIProcess/win/PageClientImpl.cpp b/Source/WebKit/UIProcess/win/PageClientImpl.cpp
+index 0ec4f66b006..aa1772e9e52 100644
+--- a/Source/WebKit/UIProcess/win/PageClientImpl.cpp
++++ b/Source/WebKit/UIProcess/win/PageClientImpl.cpp
+@@ -299,11 +299,14 @@ void PageClientImpl::didCommitLoadForMainFrame(const String& /* mimeType */, boo
+ #if ENABLE(FULLSCREEN_API)
+ WebFullScreenManagerProxyClient& PageClientImpl::fullScreenManagerProxyClient()
+ {
++    if (m_nebulaFullscreen)
++        return *m_nebulaFullscreen;
+     return *this;
+ }
+ 
+-void PageClientImpl::setFullScreenClientForTesting(std::unique_ptr<WebFullScreenManagerProxyClient>&&)
++void PageClientImpl::setFullScreenClientForTesting(std::unique_ptr<WebFullScreenManagerProxyClient>&& client)
+ {
++    m_nebulaFullscreen = WTF::move(client);
+ }
+ 
+ void PageClientImpl::closeFullScreenManager()
+diff --git a/Source/WebKit/UIProcess/win/PageClientImpl.h b/Source/WebKit/UIProcess/win/PageClientImpl.h
+index 85b82ed6e32..ed012fb0c40 100644
+--- a/Source/WebKit/UIProcess/win/PageClientImpl.h
++++ b/Source/WebKit/UIProcess/win/PageClientImpl.h
+@@ -120,6 +120,7 @@ private:
+     // Auxiliary Client Creation
+ #if ENABLE(FULLSCREEN_API)
+     WebFullScreenManagerProxyClient& fullScreenManagerProxyClient() final;
++    std::unique_ptr<WebFullScreenManagerProxyClient> m_nebulaFullscreen;
+     void setFullScreenClientForTesting(std::unique_ptr<WebFullScreenManagerProxyClient>&&) final;
+ #endif
+ 

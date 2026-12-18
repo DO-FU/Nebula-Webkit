@@ -1,0 +1,36 @@
+Nebula WebKit - Third-Party Notices and License Scope
+=====================================================
+
+Nebula WebKit is a Windows x64 port and derivative of WebKit. It is NOT
+licensed under Creative Commons BY-NC-SA. The engine, patches, media layer
+and build scripts keep the licenses of the projects they come from.
+
+1. WEBKIT
+---------
+Upstream: https://github.com/WebKit/WebKit
+Pinned revision: 1c9d29101ec2ee917fa8509bc72fb28eaf9623e2 (see engine.json)
+WebKit is distributed mainly under the GNU Lesser General Public License
+version 2.1 (LGPL-2.1) and BSD-style licenses, with additional third-party
+licenses for bundled components. Copies are in licenses/WebKit/.
+The patches/ directory modifies WebKit source. The media/ directory and
+the build scripts are Nebula-specific additions derived from and used with
+WebKit and remain under the compatible WebKit licenses. When distributing
+binaries, provide the corresponding WebKit source and patches as required
+by the LGPL and keep all copyright notices.
+
+2. FFMPEG (streaming builds)
+----------------------------
+Streaming builds download an LGPL FFmpeg shared build. See
+licenses/FFmpeg-LICENSE.txt and keep it with binary distributions.
+
+3. THIRD-PARTY COMPONENTS IN WEBKIT AND SDK
+--------------------------------------------
+WebKit and its dependencies (Skia, ANGLE, ICU, libcurl, libressl, ICU,
+and others) keep their own licenses. See licenses/WebKit/, the pinned
+upstream checkout, and the generated SDK manifest.
+
+4. NEBULA-SPECIFIC PATCHES AND BUILD SCRIPTS
+---------------------------------------------
+The Nebula patches, media bridge and export scripts are provided as-is
+for use with WebKit. They inherit the license terms of the WebKit code
+they modify or link with. No non-commercial restriction is added.

@@ -1,0 +1,33 @@
+diff --git a/Source/ThirdParty/skia/CMakeLists.txt b/Source/ThirdParty/skia/CMakeLists.txt
+index b4f35b91254..f508179eebd 100644
+--- a/Source/ThirdParty/skia/CMakeLists.txt
++++ b/Source/ThirdParty/skia/CMakeLists.txt
+@@ -1012,6 +1012,19 @@ target_include_directories(Skia
+ )
+ 
+ file(MAKE_DIRECTORY "${Skia_FRAMEWORK_HEADERS_DIR}/top")
++if(WIN32)
++
++    function(skia_link_headers src dest)
++        file(GLOB_RECURSE headers RELATIVE "${src}" "${src}/*")
++        foreach(header IN LISTS headers)
++            get_filename_component(folder "${dest}/${header}" DIRECTORY)
++            file(MAKE_DIRECTORY "${folder}")
++            file(CREATE_LINK "${src}/${header}" "${dest}/${header}")
++        endforeach()
++    endfunction()
++    skia_link_headers("${CMAKE_CURRENT_SOURCE_DIR}/include" "${Skia_FRAMEWORK_HEADERS_DIR}/top/skia")
++    skia_link_headers("${CMAKE_CURRENT_SOURCE_DIR}/modules/svg/include" "${Skia_FRAMEWORK_HEADERS_DIR}/mod/skia/modules/svg")
++else()
+ file(CREATE_LINK
+     "${CMAKE_CURRENT_SOURCE_DIR}/include"
+     "${Skia_FRAMEWORK_HEADERS_DIR}/top/skia"
+@@ -1025,6 +1038,8 @@ file(CREATE_LINK
+     SYMBOLIC
+ )
+ 
++endif()
++
+ target_compile_definitions(Skia PRIVATE
+     SKIA_IMPLEMENTATION=1
+ 

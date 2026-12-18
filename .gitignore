@@ -1,0 +1,15 @@
+# BUILD OUTPUTS AND LOCAL UPSTREAM CHECKOUT (NEVER COMMIT)
+/out/
+/upstream/
+/tools-local/
+/sdk/
+/build/
+*.log
+*.tmp
+
+# LOCAL REFERENCE DOCS (NEVER PUBLISH)
+*.md
+
+# GENERATED TEST FILES
+__pycache__/
+*.pyc

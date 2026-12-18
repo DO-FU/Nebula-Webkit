@@ -1,0 +1,62 @@
+diff --git a/Source/WebCore/platform/network/curl/CurlFormDataStream.h b/Source/WebCore/platform/network/curl/CurlFormDataStream.h
+index 2290fd7b85a..dca8f70b64b 100644
+--- a/Source/WebCore/platform/network/curl/CurlFormDataStream.h
++++ b/Source/WebCore/platform/network/curl/CurlFormDataStream.h
+@@ -39,6 +39,20 @@ public:
+ 
+     void clean();
+ 
++    bool rewindMemoryBody()
++    {
++        if (m_formData) {
++            for (auto& element : m_formData->elements()) {
++                if (!std::holds_alternative<Vector<uint8_t>>(element.data))
++                    return false;
++            }
++        }
++        m_elementPosition = 0;
++        m_dataOffset = 0;
++        m_totalReadSize = 0;
++        return true;
++    }
++
+     const Vector<uint8_t>* getPostData();
+     unsigned long long totalSize();
+ 
+diff --git a/Source/WebCore/platform/network/curl/CurlRequest.cpp b/Source/WebCore/platform/network/curl/CurlRequest.cpp
+index 07f3f3d8b1a..69933cbc170 100644
+--- a/Source/WebCore/platform/network/curl/CurlRequest.cpp
++++ b/Source/WebCore/platform/network/curl/CurlRequest.cpp
+@@ -553,12 +553,23 @@ void CurlRequest::appendAcceptLanguageHeaderIfNeeded(HTTPHeaderMap& header)
+         header.add(HTTPHeaderName::AcceptLanguage, language);
+ }
+ 
++// libcurl may need to rewind an upload when a pooled connection expires.
++// Support only absolute rewind of immutable, memory-backed form bodies.
++static int seekFormBody(void* data, curl_off_t offset, int origin)
++{
++    if (!data || origin != SEEK_SET || offset)
++        return CURL_SEEKFUNC_CANTSEEK;
++    return static_cast<CurlFormDataStream*>(data)->rewindMemoryBody() ? CURL_SEEKFUNC_OK : CURL_SEEKFUNC_CANTSEEK;
++}
++
+ void CurlRequest::setupPUT()
+ {
+     curl_off_t totalSize = m_formDataStream.totalSize();
+ 
+     m_curlHandle->enableHttpPutRequest(totalSize);
+     m_curlHandle->setReadCallbackFunction(willSendDataCallback, this);
++    curl_easy_setopt(m_curlHandle->handle(), CURLOPT_SEEKDATA, &m_formDataStream);
++    curl_easy_setopt(m_curlHandle->handle(), CURLOPT_SEEKFUNCTION, seekFormBody);
+ 
+     // Disable a "Expect: 100-continue" header
+     m_curlHandle->removeRequestHeader("Expect"_s);
+@@ -570,6 +581,8 @@ void CurlRequest::setupPOST()
+ 
+     m_curlHandle->enableHttpPostRequest(totalSize);
+     m_curlHandle->setReadCallbackFunction(willSendDataCallback, this);
++    curl_easy_setopt(m_curlHandle->handle(), CURLOPT_SEEKDATA, &m_formDataStream);
++    curl_easy_setopt(m_curlHandle->handle(), CURLOPT_SEEKFUNCTION, seekFormBody);
+ 
+     // Override the default POST Content-Type: header
+     if (!m_request.hasHTTPHeader(HTTPHeaderName::ContentType) && !totalSize)

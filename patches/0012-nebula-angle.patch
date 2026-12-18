@@ -1,0 +1,185 @@
+diff --git a/Source/WebKit/GPUProcess/graphics/wc/WCScene.cpp b/Source/WebKit/GPUProcess/graphics/wc/WCScene.cpp
+index d82bbeb3390..0b63462fea6 100644
+--- a/Source/WebKit/GPUProcess/graphics/wc/WCScene.cpp
++++ b/Source/WebKit/GPUProcess/graphics/wc/WCScene.cpp
+@@ -44,6 +44,7 @@
+ #include <WebCore/TextureMapperSparseBackingStore.h>
+ #include <wtf/TZoneMallocInlines.h>
+ #include <wtf/UniqueRef.h>
++#include "../../../../../../media/NebulaAngle.h"
+ 
+ namespace WebKit {
+ 
+@@ -72,6 +73,7 @@ public:
+     std::unique_ptr<WebCore::TextureMapperSparseBackingStore> backingStore;
+     std::unique_ptr<WebCore::TextureMapperLayer> backdropLayer;
+     WCContentBuffer* contentBuffer { nullptr };
++    std::unique_ptr<NebulaAngle> video;
+     Markable<WebCore::LayerHostingContextIdentifier> hostIdentifier;
+ };
+ 
+@@ -94,6 +96,7 @@ WCScene::~WCScene()
+ {
+     if (!m_context->makeContextCurrent())
+         return;
++    m_layers.clear();
+     m_textureMapper = nullptr;
+ }
+ 
+@@ -218,12 +221,23 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
+             layer->texmapLayer->setBackdropFiltersRect(layerUpdate.backdropFiltersRect);
+         }
+         if (layerUpdate.changes & WCLayerChange::PlatformLayer) {
+-            if (!layerUpdate.platformLayer.hasLayer) {
++            if (layerUpdate.platformLayer.video) {
++                auto next = makeUnique<NebulaAngle>();
++                if (next->importFrame(layerUpdate.platformLayer.video->get())) {
++                    if (layer->contentBuffer) {
++                        layer->contentBuffer->setClient(nullptr);
++                        layer->contentBuffer = nullptr;
++                    }
++                    layer->texmapLayer->setContentsLayer(next.get());
++                    layer->video = WTF::move(next);
++                }
++            } else if (!layerUpdate.platformLayer.hasLayer) {
+                 if (layer->contentBuffer) {
+                     layer->contentBuffer->setClient(nullptr);
+                     layer->contentBuffer = nullptr;
+                 }
+                 layer->texmapLayer->setContentsLayer(nullptr);
++                layer->video.reset();
+             } else {
+                 WCContentBuffer* contentBuffer = nullptr;
+                 for (auto identifier : layerUpdate.platformLayer.identifiers)
+@@ -234,6 +248,7 @@ std::optional<UpdateInfo> WCScene::update(WCUpdateInfo&& update)
+                     contentBuffer->setClient(layer);
+                     layer->contentBuffer = contentBuffer;
+                     layer->texmapLayer->setContentsLayer(contentBuffer->platformLayer());
++                    layer->video.reset();
+                 }
+             }
+         }
+diff --git a/Source/WebKit/WebProcess/WebPage/wc/GraphicsLayerWC.cpp b/Source/WebKit/WebProcess/WebPage/wc/GraphicsLayerWC.cpp
+index e14c7b48a84..352680b1d68 100644
+--- a/Source/WebKit/WebProcess/WebPage/wc/GraphicsLayerWC.cpp
++++ b/Source/WebKit/WebProcess/WebPage/wc/GraphicsLayerWC.cpp
+@@ -30,6 +30,7 @@
+ #if USE(GRAPHICS_LAYER_WC)
+ 
+ #include "WCPlatformLayerGCGL.h"
++#include "../../../../../../media/NebulaLayer.h"
+ #include "WCTileGrid.h"
+ #include <WebCore/GraphicsContext.h>
+ #include <WebCore/TransformState.h>
+@@ -169,6 +170,8 @@ GraphicsLayerWC::GraphicsLayerWC(Type layerType, GraphicsLayerClient& client, Ob
+ 
+ GraphicsLayerWC::~GraphicsLayerWC()
+ {
++    if (m_videoLayer)
++        m_platformLayer->setClient(nullptr);
+     willBeDestroyed();
+     if (m_observer)
+         m_observer->graphicsLayerRemoved(*this);
+@@ -426,12 +429,17 @@ void GraphicsLayerWC::setContentsToSolidColor(const Color& color)
+     noteLayerPropertyChanged(WCLayerChange::SolidColor);
+ }
+ 
+-void GraphicsLayerWC::setContentsToPlatformLayer(PlatformLayer* platformLayer, ContentsLayerPurpose)
++void GraphicsLayerWC::setContentsToPlatformLayer(PlatformLayer* platformLayer, ContentsLayerPurpose purpose)
+ {
+     m_hasContentsDisplayDelegate = false;
+     if (m_platformLayer == platformLayer)
+         return;
++    if (m_videoLayer)
++        m_platformLayer->setClient(nullptr);
+     m_platformLayer = platformLayer;
++    m_videoLayer = platformLayer && purpose == ContentsLayerPurpose::Media;
++    if (m_videoLayer)
++        m_platformLayer->setClient(this);
+     noteLayerPropertyChanged(WCLayerChange::PlatformLayer);
+     updateDebugIndicators();
+ }
+@@ -631,7 +639,9 @@ void GraphicsLayerWC::flushCompositingStateForThisLayerOnly()
+     if (update.changes & WCLayerChange::PlatformLayer) {
+         update.platformLayer.hasLayer = m_platformLayer;
+ #if ENABLE(WEBGL)
+-        if (m_platformLayer)
++        if (m_videoLayer)
++            update.platformLayer.video = static_cast<NebulaLayer*>(m_platformLayer)->handle();
++        else if (m_platformLayer)
+             update.platformLayer.identifiers = static_cast<WCPlatformLayerGCGL*>(m_platformLayer)->takeContentBufferIdentifiers();
+ #endif
+     }
+diff --git a/Source/WebKit/WebProcess/WebPage/wc/GraphicsLayerWC.h b/Source/WebKit/WebProcess/WebPage/wc/GraphicsLayerWC.h
+index bf335bec026..3e5dcb58294 100644
+--- a/Source/WebKit/WebProcess/WebPage/wc/GraphicsLayerWC.h
++++ b/Source/WebKit/WebProcess/WebPage/wc/GraphicsLayerWC.h
+@@ -28,6 +28,7 @@
+ #if USE(GRAPHICS_LAYER_WC)
+ 
+ #include "WCUpdateInfo.h"
++#include <WebCore/TextureMapperPlatformLayer.h>
+ #include <WebCore/GraphicsLayerContentsDisplayDelegate.h>
+ #include <wtf/DoublyLinkedList.h>
+ 
+@@ -38,7 +39,15 @@ class TransformState;
+ namespace WebKit {
+ class WCTiledBacking;
+ 
+-class GraphicsLayerWC final : public WebCore::GraphicsLayer, public DoublyLinkedListNode<GraphicsLayerWC> {
++class GraphicsLayerWC final : public WebCore::GraphicsLayer, public DoublyLinkedListNode<GraphicsLayerWC>, private WebCore::TextureMapperPlatformLayer::Client {
++    bool m_videoLayer { false };
++    void platformLayerWillBeDestroyed() final
++    {
++        m_platformLayer = nullptr;
++        m_videoLayer = false;
++        setContentsNeedsDisplay();
++    }
++    void setPlatformLayerNeedsDisplay() final { setContentsNeedsDisplay(); }
+ public:
+     struct Observer {
+         virtual void graphicsLayerAdded(GraphicsLayerWC&) = 0;
+diff --git a/Source/WebKit/WebProcess/WebPage/wc/WCUpdateInfo.h b/Source/WebKit/WebProcess/WebPage/wc/WCUpdateInfo.h
+index cf0ba75b7b4..ed2868a85cb 100644
+--- a/Source/WebKit/WebProcess/WebPage/wc/WCUpdateInfo.h
++++ b/Source/WebKit/WebProcess/WebPage/wc/WCUpdateInfo.h
+@@ -28,6 +28,9 @@
+ #if USE(GRAPHICS_LAYER_WC)
+ 
+ #include "WCBackingStore.h"
++#if OS(WINDOWS)
++#include <wtf/win/Win32Handle.h>
++#endif
+ #include "WCContentBufferIdentifier.h"
+ #include <WebCore/GraphicsLayer.h>
+ #include <WebCore/TextureMapperSparseBackingStore.h>
+@@ -116,6 +119,15 @@ struct WCLayerUpdateInfo {
+     struct PlatformLayerChanges {
+         bool hasLayer;
+         Vector<WCContentBufferIdentifier> identifiers;
++#if OS(WINDOWS)
++        std::optional<Win32Handle> video;
++        std::optional<Win32Handle> duplicateVideo() const
++        {
++            if (video && *video)
++                return Win32Handle(*video);
++            return std::nullopt;
++        }
++#endif
+     } platformLayer { };
+ 
+     Markable<WebCore::LayerHostingContextIdentifier> hostIdentifier { };
+diff --git a/Source/WebKit/WebProcess/WebPage/wc/WCUpdateInfo.serialization.in b/Source/WebKit/WebProcess/WebPage/wc/WCUpdateInfo.serialization.in
+index 9337647fa7d..a773fe83912 100644
+--- a/Source/WebKit/WebProcess/WebPage/wc/WCUpdateInfo.serialization.in
++++ b/Source/WebKit/WebProcess/WebPage/wc/WCUpdateInfo.serialization.in
+@@ -73,6 +73,9 @@ header: "WCUpdateInfo.h"
+ [Nested] struct WebKit::WCLayerUpdateInfo::PlatformLayerChanges {
+     bool hasLayer;
+     Vector<WebKit::WCContentBufferIdentifier> identifiers;
++#if OS(WINDOWS)
++    std::optional<Win32Handle> duplicateVideo();
++#endif
+ }
+ 
+ [CustomHeader] struct WebKit::WCLayerUpdateInfo {

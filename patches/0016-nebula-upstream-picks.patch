@@ -1,0 +1,580 @@
+diff --git a/Source/WebCore/platform/network/BlobResourceHandleBase.cpp b/Source/WebCore/platform/network/BlobResourceHandleBase.cpp
+index 3243d46898c59..b3651062f7b52 100644
+--- a/Source/WebCore/platform/network/BlobResourceHandleBase.cpp
++++ b/Source/WebCore/platform/network/BlobResourceHandleBase.cpp
+@@ -283,6 +283,11 @@ void BlobResourceHandleBase::readAsync()
+         );
+         if (done)
+             return;
++
++        if (erroredOrAborted()) {
++            clearStream();
++            return;
++        }
+     }
+     didFinish();
+ }
+diff --git a/Source/WebCore/dom/DocumentFullscreen.cpp b/Source/WebCore/dom/DocumentFullscreen.cpp
+index bb5c3fe40ff0f..fbdcf22bb187b 100644
+--- a/Source/WebCore/dom/DocumentFullscreen.cpp
++++ b/Source/WebCore/dom/DocumentFullscreen.cpp
+@@ -689,6 +689,7 @@ void DocumentFullscreen::didExitFullscreen(CompletionHandler<void(ExceptionOr<vo
+         exitedFullscreenElement->didStopBeingFullscreenElement();
+ 
+     m_areKeysEnabledInFullscreen = false;
++    m_keyboardLockMode = FullscreenOptions::KeyboardLock::None;
+     m_fullscreenElement = nullptr;
+     m_pendingFullscreenElement = nullptr;
+ 
+@@ -849,6 +850,7 @@ void DocumentFullscreen::setAnimatingFullscreen(bool flag)
+ 
+ void DocumentFullscreen::clear()
+ {
++    m_keyboardLockMode = FullscreenOptions::KeyboardLock::None;
+     m_pendingFullscreenElement = nullptr;
+     m_fullscreenElement = nullptr;
+ }
+diff --git a/Source/WebCore/dom/Element.cpp b/Source/WebCore/dom/Element.cpp
+index 80cd57700497e..914b1e7f064e8 100644
+--- a/Source/WebCore/dom/Element.cpp
++++ b/Source/WebCore/dom/Element.cpp
+@@ -5524,12 +5524,19 @@ void Element::requestFullscreen(FullscreenOptions&& options, RefPtr<DeferredProm
+         }
+     }
+ 
+-    protect(protect(document())->fullscreen())->requestFullscreen(*this, DocumentFullscreen::FullscreenCheckType::EnforceIFrameAllowFullscreenRequirement, [promise = WTF::move(promise)](auto result) {
+-        if (!promise)
++    protect(protect(document())->fullscreen())->requestFullscreen(*this, DocumentFullscreen::FullscreenCheckType::EnforceIFrameAllowFullscreenRequirement, [weakDocument = WeakPtr { document() }, promise = WTF::move(promise)](auto result) {
++        if (result.hasException()) {
++            // A rejected request never starts a session, so its keyboard lock mode must not outlive it.
++            if (RefPtr document = weakDocument.get())
++                protect(document->fullscreen())->setKeyboardLockMode(FullscreenOptions::KeyboardLock::None);
++
++            if (promise)
++                promise->reject(result.releaseException());
+             return;
+-        if (result.hasException())
+-            return promise->reject(result.releaseException());
+-        return promise->resolve();
++        }
++
++        if (promise)
++            promise->resolve();
+     });
+ }
+ 
+diff --git a/Source/WebCore/Modules/webaudio/BaseAudioContext.cpp b/Source/WebCore/Modules/webaudio/BaseAudioContext.cpp
+index 04c83f6724232..a5911f26859e0 100644
+--- a/Source/WebCore/Modules/webaudio/BaseAudioContext.cpp
++++ b/Source/WebCore/Modules/webaudio/BaseAudioContext.cpp
+@@ -225,6 +225,12 @@ void BaseAudioContext::uninitialize()
+     // Don't allow the context to initialize a second time after it's already been explicitly uninitialized.
+     m_isAudioThreadFinished = true;
+ 
++    {
++        Locker locker { graphLock() };
++        // The rendering snapshot is only refreshed on the audio thread, which is now gone.
++        m_renderingAutomaticPullNodes.clear();
++    }
++
+     finishTailProcessing();
+ 
+     {
+@@ -244,7 +250,6 @@ void BaseAudioContext::uninitialize()
+             if (is<AudioScheduledSourceNode>(node.get()))
+                 removeAutomaticPullNode(node.get());
+         }
+-        m_renderingAutomaticPullNodes.clear();
+     }
+ 
+     // Get rid of the sources which may still be playing.
+@@ -944,12 +949,12 @@ void BaseAudioContext::removeAutomaticPullNode(AudioNode& node)
+ 
+     if (m_automaticPullNodes.remove(&node)) {
+         if (m_isAudioThreadFinished) {
+-            // If the audio thread is finished, update m_renderingAutomaticPullNodes
+-            // directly instead of setting m_automaticPullNodesNeedUpdating and waiting
+-            // for the next rendering quantum (which will not happen). This is safe
+-            // since the audio thread has been terminated and thus cannot be using this
+-            // vector anymore.
+-            m_renderingAutomaticPullNodes.removeFirst(&node);
++            // m_renderingAutomaticPullNodes is a snapshot of m_automaticPullNodes that only ever gets
++            // refreshed by updateAutomaticPullNodes() on the audio thread. The audio thread is gone, so
++            // no further rendering quantum will refresh it and a stale entry here would outlive the node
++            // it points to. uninitialize() cleared the snapshot as soon as the audio thread finished, and
++            // nothing but the audio thread ever repopulates it, so it must still be empty.
++            RELEASE_ASSERT(m_renderingAutomaticPullNodes.isEmpty());
+         } else
+             m_automaticPullNodesNeedUpdating = true;
+     }
+diff --git a/Source/WebCore/animation/ViewTimeline.cpp b/Source/WebCore/animation/ViewTimeline.cpp
+index d11f23a8e54f4..6b74922989aec 100644
+--- a/Source/WebCore/animation/ViewTimeline.cpp
++++ b/Source/WebCore/animation/ViewTimeline.cpp
+@@ -287,9 +287,7 @@ void ViewTimeline::cacheCurrentTime()
+ 
+         StickinessAdjustmentData stickyData;
+         if (CheckedPtr stickyContainer = dynamicDowncast<RenderBoxModelObject>(this->stickyContainer().get())) {
+-            FloatRect constrainingRect = stickyContainer->constrainingRectForStickyPosition();
+-            StickyPositionViewportConstraints constraints;
+-            stickyContainer->computeStickyPositionConstraints(constraints, constrainingRect);
++            auto constraints = stickyContainer->computeStickyPositionConstraints();
+             stickyData = StickinessAdjustmentData::computeStickinessAdjustmentData(constraints, scrollDirection, scrollContainerSize, subjectSize, subjectOffset);
+         }
+ 
+diff --git a/Source/WebCore/page/scrolling/ScrollingConstraints.cpp b/Source/WebCore/page/scrolling/ScrollingConstraints.cpp
+index 85fcb032991f3..659ecdbace0d0 100644
+--- a/Source/WebCore/page/scrolling/ScrollingConstraints.cpp
++++ b/Source/WebCore/page/scrolling/ScrollingConstraints.cpp
+@@ -115,6 +115,23 @@ FloatPoint StickyPositionViewportConstraints::anchorLayerPositionAtLastLayout()
+     return m_layerPositionAtLastLayout + m_anchorLayerOffsetAtLastLayout;
+ }
+ 
++void StickyPositionViewportConstraints::copyVerticalConstraintsFrom(const StickyPositionViewportConstraints& other)
++{
++    auto replaceVerticalParts = [](FloatRect& rect, const FloatRect& other) {
++        rect.setY(other.y());
++        rect.setHeight(other.height());
++    };
++    replaceVerticalParts(m_constrainingRectAtLastLayout, other.m_constrainingRectAtLastLayout);
++    replaceVerticalParts(m_containingBlockRect, other.m_containingBlockRect);
++    replaceVerticalParts(m_stickyBoxRect, other.m_stickyBoxRect);
++
++    m_topOffset = other.m_topOffset;
++    m_bottomOffset = other.m_bottomOffset;
++
++    AnchorEdges verticalEdges = AnchorEdgeTop | AnchorEdgeBottom;
++    setAnchorEdges((anchorEdges() & ~verticalEdges) | (other.anchorEdges() & verticalEdges));
++}
++
+ FloatRect StickyPositionViewportConstraints::computeStickyExtent() const
+ {
+     float minShiftX = 0;
+diff --git a/Source/WebCore/page/scrolling/ScrollingConstraints.h b/Source/WebCore/page/scrolling/ScrollingConstraints.h
+index af64fe2d7934a..160a7f36553fb 100644
+--- a/Source/WebCore/page/scrolling/ScrollingConstraints.h
++++ b/Source/WebCore/page/scrolling/ScrollingConstraints.h
+@@ -183,6 +183,12 @@ class StickyPositionViewportConstraints : public ViewportConstraints {
+     // the sticky box at every permissible position during its sticky travel.
+     NODELETE FloatRect computeStickyExtent() const;
+ 
++    // When the nearest scroll containers in the two axes differ, the horizontal parts of the rects above
++    // (x and width) are in the coordinate space of the horizontal one and the vertical parts (y and height)
++    // are in that of the vertical one. Each axis of the sticky offset only depends on its own parts.
++    // This replaces the vertical parts with those of constraints computed for the vertical scroll container.
++    void copyVerticalConstraintsFrom(const StickyPositionViewportConstraints&);
++
+     friend bool operator==(const StickyPositionViewportConstraints&, const StickyPositionViewportConstraints&) = default;
+ 
+ private:
+diff --git a/Source/WebCore/rendering/RenderBoxModelObject.cpp b/Source/WebCore/rendering/RenderBoxModelObject.cpp
+index d63ae35ce8669..cf2b2652c3021 100644
+--- a/Source/WebCore/rendering/RenderBoxModelObject.cpp
++++ b/Source/WebCore/rendering/RenderBoxModelObject.cpp
+@@ -535,16 +535,39 @@ LayoutPoint RenderBoxModelObject::adjustedPositionRelativeToOffsetParent(const L
+     return referencePoint;
+ }
+ 
+-std::pair<const RenderBox&, const RenderLayer*> RenderBoxModelObject::enclosingClippingBoxForStickyPosition() const
++// A sticky box sticks to its nearest scroll container in each axis, which differ when one of them is a
++// single-axis scroll container.
++// https://drafts.csswg.org/css-position-3/#sticky-pos
++std::pair<const RenderBox&, const RenderLayer*> RenderBoxModelObject::enclosingClippingBoxForStickyPosition(BoxAxis axis) const
+ {
+     ASSERT(isStickilyPositioned());
+-    auto* clipLayer = hasLayer() ? layer()->enclosingOverflowClipLayer(ExcludeSelf) : nullptr;
++    auto* clipLayer = hasLayer() ? layer()->enclosingScrollContainerLayer(ExcludeSelf, axis) : nullptr;
+     const RenderBox& box = clipLayer ? downcast<RenderBox>(clipLayer->renderer()) : view();
+     return { box, clipLayer };
+ }
+ 
+-void RenderBoxModelObject::computeStickyPositionConstraints(StickyPositionViewportConstraints& constraints, const FloatRect& constrainingRect) const
++StickyPositionViewportConstraints RenderBoxModelObject::computeStickyPositionConstraints() const
+ {
++    StickyPositionViewportConstraints constraints;
++    auto horizontalScrollContainer = enclosingClippingBoxForStickyPosition(BoxAxis::Horizontal);
++    CheckedRef horizontalScrollContainerBox = horizontalScrollContainer.first;
++    CheckedPtr horizontalScrollContainerLayer = horizontalScrollContainer.second;
++    computeStickyPositionConstraints(constraints, horizontalScrollContainerBox.get(), horizontalScrollContainerLayer.get());
++
++    auto verticalScrollContainer = enclosingClippingBoxForStickyPosition(BoxAxis::Vertical);
++    CheckedRef verticalScrollContainerBox = verticalScrollContainer.first;
++    CheckedPtr verticalScrollContainerLayer = verticalScrollContainer.second;
++    if (verticalScrollContainerLayer != horizontalScrollContainerLayer) {
++        StickyPositionViewportConstraints verticalConstraints;
++        computeStickyPositionConstraints(verticalConstraints, verticalScrollContainerBox.get(), verticalScrollContainerLayer.get());
++        constraints.copyVerticalConstraintsFrom(verticalConstraints);
++    }
++    return constraints;
++}
++
++void RenderBoxModelObject::computeStickyPositionConstraints(StickyPositionViewportConstraints& constraints, const RenderBox& scrollContainer, const RenderLayer* scrollContainerLayer) const
++{
++    auto constrainingRect = constrainingRectForStickyPosition(scrollContainer, scrollContainerLayer);
+     constraints.setConstrainingRectAtLastLayout(constrainingRect);
+ 
+     // Do not use anonymous containing blocks to determine sticky constraints. We want the size
+@@ -557,9 +580,8 @@ void RenderBoxModelObject::computeStickyPositionConstraints(StickyPositionViewpo
+         containingBlock = containingBlock->containingBlock();
+     ASSERT(containingBlock);
+ 
+-    auto enclosingClipping = enclosingClippingBoxForStickyPosition();
+-    CheckedRef enclosingClippingBox = enclosingClipping.first;
+-    CheckedPtr enclosingClippingLayer = enclosingClipping.second;
++    CheckedRef enclosingClippingBox = scrollContainer;
++    CheckedPtr enclosingClippingLayer = scrollContainerLayer;
+ 
+     LayoutRect containerContentRect;
+     if (!enclosingClippingLayer || (containingBlock != enclosingClippingBox.ptr())) {
+@@ -679,12 +701,9 @@ void RenderBoxModelObject::computeStickyPositionConstraints(StickyPositionViewpo
+     }
+ }
+ 
+-FloatRect RenderBoxModelObject::constrainingRectForStickyPosition() const
++FloatRect RenderBoxModelObject::constrainingRectForStickyPosition(const RenderBox& enclosingClippingBox, const RenderLayer* enclosingClippingLayer) const
+ {
+-    CheckedPtr enclosingClippingLayer = hasLayer() ? layer()->enclosingOverflowClipLayer(ExcludeSelf) : nullptr;
+-
+     if (enclosingClippingLayer) {
+-        RenderBox& enclosingClippingBox = downcast<RenderBox>(enclosingClippingLayer->renderer());
+         LayoutRect clipRect = enclosingClippingBox.overflowClipRect({ });
+         clipRect.contract(LayoutSize(enclosingClippingBox.paddingLeft() + enclosingClippingBox.paddingRight(),
+             enclosingClippingBox.paddingTop() + enclosingClippingBox.paddingBottom()));
+@@ -709,12 +728,10 @@ FloatRect RenderBoxModelObject::constrainingRectForStickyPosition() const
+ 
+ LayoutSize RenderBoxModelObject::stickyPositionOffset() const
+ {
+-    FloatRect constrainingRect = constrainingRectForStickyPosition();
+-    StickyPositionViewportConstraints constraints;
+-    computeStickyPositionConstraints(constraints, constrainingRect);
+-    
++    auto constraints = computeStickyPositionConstraints();
++
+     // The sticky offset is physical, so we can just return the delta computed in absolute coords (though it may be wrong with transforms).
+-    return LayoutSize(constraints.computeStickyOffset(constrainingRect));
++    return LayoutSize(constraints.computeStickyOffset(constraints.constrainingRectAtLastLayout()));
+ }
+ 
+ LayoutSize RenderBoxModelObject::offsetForInFlowPosition() const
+diff --git a/Source/WebCore/rendering/RenderBoxModelObject.h b/Source/WebCore/rendering/RenderBoxModelObject.h
+index fc526fab834c9..c6a912173ee60 100644
+--- a/Source/WebCore/rendering/RenderBoxModelObject.h
++++ b/Source/WebCore/rendering/RenderBoxModelObject.h
+@@ -87,9 +87,8 @@ class RenderBoxModelObject : public RenderLayerModelObject {
+ 
+     LayoutSize relativePositionOffset() const;
+ 
+-    FloatRect constrainingRectForStickyPosition() const;
+-    NODELETE std::pair<const RenderBox&, const RenderLayer*> enclosingClippingBoxForStickyPosition() const;
+-    void computeStickyPositionConstraints(StickyPositionViewportConstraints&, const FloatRect& constrainingRect) const;
++    NODELETE std::pair<const RenderBox&, const RenderLayer*> enclosingClippingBoxForStickyPosition(BoxAxis) const;
++    StickyPositionViewportConstraints computeStickyPositionConstraints() const;
+     LayoutSize stickyPositionOffset() const;
+ 
+     LayoutSize offsetForInFlowPosition() const;
+@@ -279,6 +278,9 @@ class RenderBoxModelObject : public RenderLayerModelObject {
+ 
+ private:
+     RenderBlock* containingBlockForAutoHeightDetectionGeneric(const auto& logicalHeight) const;
++
++    FloatRect constrainingRectForStickyPosition(const RenderBox& scrollContainer, const RenderLayer* scrollContainerLayer) const;
++    void computeStickyPositionConstraints(StickyPositionViewportConstraints&, const RenderBox& scrollContainer, const RenderLayer* scrollContainerLayer) const;
+ };
+ 
+ NODELETE bool isEmptyInline(const RenderBoxModelObject&);
+diff --git a/Source/WebCore/rendering/RenderLayer.cpp b/Source/WebCore/rendering/RenderLayer.cpp
+index 2f0ea8612a30a..41844746ba4d8 100644
+--- a/Source/WebCore/rendering/RenderLayer.cpp
++++ b/Source/WebCore/rendering/RenderLayer.cpp
+@@ -2013,6 +2013,19 @@ RenderLayer* RenderLayer::enclosingOverflowClipLayer(IncludeSelfOrNot includeSel
+     return nullptr;
+ }
+ 
++RenderLayer* RenderLayer::enclosingScrollContainerLayer(IncludeSelfOrNot includeSelf, BoxAxis axis) const
++{
++    const RenderLayer* layer = (includeSelf == IncludeSelf) ? this : parent();
++    while (layer) {
++        auto& renderer = layer->renderer();
++        if (renderer.hasPotentiallyScrollableOverflow() && isScrollableOverflow(axis == BoxAxis::Horizontal ? renderer.style().overflowX() : renderer.style().overflowY()))
++            return const_cast<RenderLayer*>(layer);
++
++        layer = layer->parent();
++    }
++    return nullptr;
++}
++
+ // FIXME: This is terrible. Bring back a cached bit for this someday. This crawl is going to slow down all
+ // painting of content inside paginated layers.
+ bool RenderLayer::hasCompositedLayerInEnclosingPaginationChain() const
+diff --git a/Source/WebCore/rendering/RenderLayer.h b/Source/WebCore/rendering/RenderLayer.h
+index 05443ddc87aa5..1c19bd33ee69a 100644
+--- a/Source/WebCore/rendering/RenderLayer.h
++++ b/Source/WebCore/rendering/RenderLayer.h
+@@ -681,6 +681,8 @@ class RenderLayer final : public UniquelyOwned<RenderLayer> {
+     RenderLayer* clippingRootForPainting() const;
+ 
+     NODELETE RenderLayer* enclosingOverflowClipLayer(IncludeSelfOrNot) const;
++    // Like enclosingOverflowClipLayer(), but skips single-axis scroll containers that don't scroll in the given axis.
++    NODELETE RenderLayer* enclosingScrollContainerLayer(IncludeSelfOrNot, BoxAxis) const;
+ 
+     // Enclosing compositing layer; if includeSelf is true, may return this.
+     NODELETE RenderLayer* enclosingCompositingLayer(IncludeSelfOrNot = IncludeSelf) const;
+diff --git a/Source/WebCore/rendering/RenderLayerCompositor.cpp b/Source/WebCore/rendering/RenderLayerCompositor.cpp
+index 5dd537a9de7c7..957b38bd3a987 100644
+--- a/Source/WebCore/rendering/RenderLayerCompositor.cpp
++++ b/Source/WebCore/rendering/RenderLayerCompositor.cpp
+@@ -2807,9 +2807,8 @@ void RenderLayerCompositor::computeExtent(const LayerOverlapMap& overlapMap, con
+         // because it could be moved around without re-computing overlap.
+         auto scrollInflated = m_renderView->frameView().fixedScrollableAreaBoundsInflatedForScrolling(extent.bounds);
+         CheckedRef box = downcast<RenderBoxModelObject>(renderer);
+-        StickyPositionViewportConstraints constraints;
+-        auto constrainingRect = box->constrainingRectForStickyPosition();
+-        box->computeStickyPositionConstraints(constraints, constrainingRect);
++        auto constraints = box->computeStickyPositionConstraints();
++        auto constrainingRect = constraints.constrainingRectAtLastLayout();
+         auto stickyBounds = LayoutRect(constraints.computeStickyExtent());
+         // extent.bounds includes the current sticky offset, but the sticky extent is relative to the box without that offset,
+         // so remove the offset when positioning the sticky extent.
+@@ -5950,8 +5949,7 @@ StickyPositionViewportConstraints RenderLayerCompositor::computeStickyViewportCo
+         return { };
+     }
+ 
+-    StickyPositionViewportConstraints constraints;
+-    renderer.computeStickyPositionConstraints(constraints, renderer.constrainingRectForStickyPosition());
++    auto constraints = renderer.computeStickyPositionConstraints();
+ 
+     constraints.setViewportRectAtLastLayout(m_renderView->frameView().rectForFixedPositionLayout());
+     constraints.setLayerPositionAtLastLayout(scrollingNodeLayer->position());
+diff --git a/Source/WebCore/style/StyleExtractorCustom.h b/Source/WebCore/style/StyleExtractorCustom.h
+index 1929c394ef0d4..088c003033fd4 100644
+--- a/Source/WebCore/style/StyleExtractorCustom.h
++++ b/Source/WebCore/style/StyleExtractorCustom.h
+@@ -340,7 +340,7 @@ template<CSSPropertyID propertyID> struct InsetEdgeSharedAdaptor {
+ 
+             LayoutUnit containingBlockSize;
+             if (box->isStickilyPositioned()) {
+-                CheckedRef enclosingClippingBox = box->enclosingClippingBoxForStickyPosition().first;
++                CheckedRef enclosingClippingBox = box->enclosingClippingBoxForStickyPosition(isVerticalProperty ? BoxAxis::Vertical : BoxAxis::Horizontal).first;
+                 if (isVerticalProperty == enclosingClippingBox->isHorizontalWritingMode())
+                     containingBlockSize = enclosingClippingBox->contentBoxLogicalHeight();
+                 else
+diff --git a/Source/WebCore/rendering/RenderElement.h b/Source/WebCore/rendering/RenderElement.h
+index 7075f267fbf82..849edf1aa1458 100644
+--- a/Source/WebCore/rendering/RenderElement.h
++++ b/Source/WebCore/rendering/RenderElement.h
+@@ -239,6 +239,7 @@ class RenderElement : public RenderObject, private Layout::ElementBox {
+ 
+     inline bool hasBackground() const; // Defined in RenderElementStyleInlines.h.
+     inline bool hasMask() const; // Defined in RenderElementStyleInlines.h.
++    inline bool maskHasNoClipLayer() const; // Defined in RenderElementStyleInlines.h.
+     inline bool hasClip() const; // Defined in RenderElementStyleInlines.h.
+     inline bool hasClipOrNonVisibleOverflow() const; // Defined in RenderElementStyleInlines.h.
+     inline bool hasClipPath() const; // Defined in RenderElementStyleInlines.h.
+diff --git a/Source/WebCore/rendering/RenderElementStyleInlines.h b/Source/WebCore/rendering/RenderElementStyleInlines.h
+index dfa5b0bddafe4..0f4d18b3a20b4 100644
+--- a/Source/WebCore/rendering/RenderElementStyleInlines.h
++++ b/Source/WebCore/rendering/RenderElementStyleInlines.h
+@@ -42,6 +42,7 @@ inline bool RenderElement::hasClipPath() const { return !style().clipPath().isNo
+ inline bool RenderElement::hasFilter() const { return !style().filter().isNone(); }
+ inline bool RenderElement::hasHiddenBackface() const { return style().backfaceVisibility() == BackfaceVisibility::Hidden; }
+ inline bool RenderElement::hasMask() const { return Style::hasImageInAnyLayer(style().maskLayers()) || !style().maskBorderSource().isNone(); }
++inline bool RenderElement::maskHasNoClipLayer() const { return Style::hasImageWithClip(style().maskLayers(), FillBox::NoClip); }
+ inline bool RenderElement::hasOutline() const { return style().hasOutline() || hasOutlineAnnotation(); }
+ inline bool RenderElement::hasShapeOutside() const { return !style().shapeOutside().isNone(); }
+ inline bool RenderElement::isTransparent() const { return !style().opacity().isOpaque(); }
+diff --git a/Source/WebCore/rendering/RenderLayer.cpp b/Source/WebCore/rendering/RenderLayer.cpp
+index 41844746ba4d8..3e9f74f4b94bf 100644
+--- a/Source/WebCore/rendering/RenderLayer.cpp
++++ b/Source/WebCore/rendering/RenderLayer.cpp
+@@ -2917,8 +2917,8 @@ static void expandClipRectForDescendantsAndReflection(LayoutRect& clipRect, cons
+     TransparencyClipBoxBehavior transparencyBehavior, OptionSet<PaintBehavior> paintBehavior, const LayoutRect* paintDirtyRect)
+ {
+     // If we have a mask, then the clip is limited to the border box area (and there is
+-    // no need to examine child layers).
+-    if (!layer.renderer().hasMask()) {
++    // no need to examine child layers), unless a mask layer is not clipped.
++    if (!layer.renderer().hasMask() || layer.renderer().maskHasNoClipLayer()) {
+         // Note: we don't have to walk z-order lists since transparent elements always establish
+         // a stacking container. This means we can just walk the layer tree directly.
+         for (CheckedPtr curr = layer.firstChild(); curr; curr = curr->nextSibling()) {
+@@ -4790,8 +4790,15 @@ void RenderLayer::paintMaskForFragments(const LayerFragments& layerFragments, Gr
+ 
+         clipToRect(context, stateSaver, regionContextStateSaver, localPaintingInfo, paintBehavior, fragment.dirtyBackgroundRect(), DoNotIncludeSelfForBorderRadius); // Mask painting will handle clipping to self.
+ 
++        // A no-clip mask layer is painted over the whole dirty rect, so replace an infinite dirty rect with this layer's bounds.
++        auto dirtyRect = fragment.dirtyBackgroundRect().rect();
++        if (dirtyRect.isInfinite() && renderer().maskHasNoClipLayer()) {
++            CheckedPtr rootLayer = localPaintingInfo.rootLayer;
++            dirtyRect = calculateLayerBounds(rootLayer.get(), offsetFromAncestor(rootLayer.get()), defaultCalculateLayerBoundsFlags() | IncludeCompositedDescendants);
++        }
++
+         // Paint the mask.
+-        PaintInfo paintInfo(context, fragment.dirtyBackgroundRect().rect(), PaintPhase::Mask, paintBehavior, subtreePaintRootForRenderer, nullptr, nullptr, &localPaintingInfo.rootLayer->renderer(), this);
++        PaintInfo paintInfo(context, dirtyRect, PaintPhase::Mask, paintBehavior, subtreePaintRootForRenderer, nullptr, nullptr, &localPaintingInfo.rootLayer->renderer(), this);
+         paintContentForRenderer(paintInfo, fragment, localPaintingInfo);
+     }
+ }
+@@ -6146,7 +6153,7 @@ LayoutRect RenderLayer::localBoundingBox(OptionSet<CalculateLayerBoundsFlag> fla
+         // An SVG renderer (<text>, <foreignObject>) is masked by an SVG mask resource, and its visual
+         // overflow rect already covers that resource. The CSS mask clip rect comes from the border box
+         // and leaves out the SVG content that spills outside it, so it would cut that content off.
+-        if (!(flags & DontConstrainForMask) && box->hasMask() && !box->isSVGLayerAwareRenderer()) {
++        if (!(flags & DontConstrainForMask) && box->hasMask() && !box->maskHasNoClipLayer() && !box->isSVGLayerAwareRenderer()) {
+             result = box->maskClipRect(LayoutPoint());
+             box->physicalToBlockStartRelative(result); // The mask clip rect is in physical coordinates, so we have to convert it, since localBoundingBox is not.
+         } else if (flags.contains(ExcludeFilterOutsetsFromSelfBounds) && !box->hasLayoutOverflow()) {
+diff --git a/Source/WebCore/rendering/RenderLayerBacking.cpp b/Source/WebCore/rendering/RenderLayerBacking.cpp
+index 29e9f60b22041..3f349977a51cb 100644
+--- a/Source/WebCore/rendering/RenderLayerBacking.cpp
++++ b/Source/WebCore/rendering/RenderLayerBacking.cpp
+@@ -1267,7 +1267,11 @@ bool RenderLayerBacking::updateCompositedBounds()
+ {
+     CheckedRef owningLayer = m_owningLayer;
+     CheckedRef renderer = this->renderer();
+-    LayoutRect layerBounds = owningLayer->calculateLayerBounds(owningLayer.ptr(), { }, RenderLayer::defaultCalculateLayerBoundsFlags() | RenderLayer::ExcludeHiddenDescendants | RenderLayer::DontConstrainForMask);
++    auto boundsFlags = RenderLayer::defaultCalculateLayerBoundsFlags() | RenderLayer::ExcludeHiddenDescendants | RenderLayer::DontConstrainForMask;
++    // The mask layer gets these bounds and also masks composited descendants, so include those for a no-clip mask.
++    if (renderer->maskHasNoClipLayer())
++        boundsFlags.add(RenderLayer::IncludeCompositedDescendants);
++    LayoutRect layerBounds = owningLayer->calculateLayerBounds(owningLayer.ptr(), { }, boundsFlags);
+     // Clip to the size of the document or enclosing overflow-scroll layer.
+     // If this or an ancestor is transformed, we can't currently compute the correct rect to intersect with.
+     // We'd need RenderObject::convertContainerToLocalQuad(), which doesn't yet exist.
+diff --git a/Source/WebCore/rendering/paint/BackgroundPainter.cpp b/Source/WebCore/rendering/paint/BackgroundPainter.cpp
+index 756c2821f5c8c..516fe20c1c5fb 100644
+--- a/Source/WebCore/rendering/paint/BackgroundPainter.cpp
++++ b/Source/WebCore/rendering/paint/BackgroundPainter.cpp
+@@ -350,16 +350,26 @@ template<typename Layer> void BackgroundPainter::paintFillLayerImpl(const Color&
+         return BorderShapePainter::shapeForBorderRect(m_renderer->usedStyle(), borderRect, closedEdges);
+     };
+ 
+-    // The background of a border-shape fills its shaped border edge (the outer edge) or shaped padding edge (the inner edge), which can extend
+-    // beyond the border box. It's clipped to that edge below.
+-    std::optional<LayoutRect> shapedPaintingExtent;
+-    if ((layerClip == FillBox::BorderBox || layerClip == FillBox::PaddingBox) && style->hasBorderShape() && !clippedWithLocalScrolling && backgroundImageStrip.isEmpty()) {
+-        auto borderShape = borderShapeRespectingBleedAvoidance(closedEdges, false);
+-        auto shapeBounds = layerClip == FillBox::BorderBox ? borderShape.outerShapeBounds(snappingScaleFactor) : borderShape.innerShapeBounds(snappingScaleFactor);
+-        auto extent = unionRect(rect, enclosingLayoutRect(shapeBounds));
+-        if (extent != rect)
+-            shapedPaintingExtent = extent;
+-    }
++    // The area the layer fills, when it extends beyond the border box (std::nullopt means the border box).
++    auto paintingExtent = [&] -> std::optional<LayoutRect> {
++        // A no-clip layer's painting area is unbounded, so it covers everything being painted.
++        if (layerClip == FillBox::NoClip) {
++            if (m_paintInfo.rect.isInfinite())
++                return { };
++            return unionRect(rect, m_paintInfo.rect);
++        }
++
++        // The background of a border-shape fills its shaped border edge (the outer edge) or shaped padding edge (the inner edge), which can extend
++        // beyond the border box. It's clipped to that edge below.
++        if ((layerClip == FillBox::BorderBox || layerClip == FillBox::PaddingBox) && style->hasBorderShape() && !clippedWithLocalScrolling && backgroundImageStrip.isEmpty()) {
++            auto borderShape = borderShapeRespectingBleedAvoidance(closedEdges, false);
++            auto shapeBounds = layerClip == FillBox::BorderBox ? borderShape.outerShapeBounds(snappingScaleFactor) : borderShape.innerShapeBounds(snappingScaleFactor);
++            if (auto extent = unionRect(rect, enclosingLayoutRect(shapeBounds)); extent != rect)
++                return extent;
++        }
++
++        return { };
++    }();
+ 
+     // Fast path for drawing simple color backgrounds.
+     if (!isRoot && !clippedWithLocalScrolling && !shouldPaintBackgroundImage && isBorderFill && layer.isLast) {
+@@ -386,13 +396,13 @@ template<typename Layer> void BackgroundPainter::paintFillLayerImpl(const Color&
+             if (saveRestoreCompositeOp)
+                 context.setCompositeOperation(previousOperator);
+         } else
+-            context.fillRect(shapedPaintingExtent ? snapRectToDevicePixels(*shapedPaintingExtent, snappingScaleFactor) : pixelSnappedRect, bgColor, op);
++            context.fillRect(paintingExtent ? snapRectToDevicePixels(*paintingExtent, snappingScaleFactor) : pixelSnappedRect, bgColor, op);
+ 
+         return;
+     }
+ 
+     auto clipForBorder = [&] -> std::optional<FillBox> {
+-        if (!hasRoundedBorder)
++        if (!hasRoundedBorder || layerClip == FillBox::NoClip)
+             return { };
+ 
+         // FillBox::BorderBox radius clipping is taken care of by BleedAvoidance::UseTransparencyLayer
+@@ -411,12 +421,14 @@ template<typename Layer> void BackgroundPainter::paintFillLayerImpl(const Color&
+         case FillBox::BorderBox:
+         case FillBox::BorderArea:
+         case FillBox::BorderAreaText:
+-        case FillBox::Text:
+-        case FillBox::NoClip: {
++        case FillBox::Text: {
+             auto borderShape = borderShapeRespectingBleedAvoidance(closedEdges, isBorderFill);
+             borderShape.clipToOuterShape(context, snappingScaleFactor);
+             break;
+         }
++        case FillBox::NoClip:
++            ASSERT_NOT_REACHED();
++            break;
+         case FillBox::PaddingBox: {
+             auto borderShape = borderShapeRespectingBleedAvoidance(closedEdges, isBorderFill);
+             borderShape.clipToInnerShape(context, snappingScaleFactor);
+@@ -570,7 +582,7 @@ template<typename Layer> void BackgroundPainter::paintFillLayerImpl(const Color&
+     // FIXME: In the bgLayer.hasFiniteBounds() case, we could improve the culling test
+     // by verifying whether the background image covers the entire layout rect.
+     if (layer.isLast) {
+-        LayoutRect backgroundRect(shapedPaintingExtent.value_or(scrolledPaintRect));
++        LayoutRect backgroundRect(paintingExtent.value_or(scrolledPaintRect));
+         bool applyBoxShadowToBackground = boxShadowShouldBeAppliedToBackground(m_renderer, rect.location(), bleedAvoidance, inlineBoxIterator);
+         if (applyBoxShadowToBackground || !shouldPaintBackgroundImage || !layer.layer.hasOpaqueImage(m_renderer) || !layer.layer.hasRepeatXY() || layer.layer.size().isEmpty()) {
+             if (!applyBoxShadowToBackground)
+@@ -613,11 +625,11 @@ template<typename Layer> void BackgroundPainter::paintFillLayerImpl(const Color&
+         // Multiline inline boxes paint like the image was one long strip spanning lines. The backgroundImageStrip is this fictional rectangle.
+         auto imageRect = backgroundImageStrip.isEmpty() ? scrolledPaintRect : backgroundImageStrip;
+         auto paintOffset = backgroundImageStrip.isEmpty() ? rect.location() : backgroundImageStrip.location();
+-        auto geometry = calculateFillLayerImageGeometry(m_renderer, protect(m_paintInfo.paintContainer).get(), layer.layer, layer.zoom, paintOffset, imageRect, m_overrideOrigin, shapedPaintingExtent);
++        auto geometry = calculateFillLayerImageGeometry(m_renderer, protect(m_paintInfo.paintContainer).get(), layer.layer, layer.zoom, paintOffset, imageRect, m_overrideOrigin, paintingExtent);
+ 
+         CheckedRef<const RenderElement> clientForBackgroundImage = backgroundObject ? *backgroundObject : m_renderer.get();
+ 
+-        geometry.clip(shapedPaintingExtent ? LayoutRect(snapRectToDevicePixels(*shapedPaintingExtent, snappingScaleFactor)) : LayoutRect(pixelSnappedRect));
++        geometry.clip(paintingExtent ? LayoutRect(snapRectToDevicePixels(*paintingExtent, snappingScaleFactor)) : LayoutRect(pixelSnappedRect));
+         // Clip the destination too so drawTiled() can skip tiling when one tile covers the visible area.
+         if (paddingOrContentClipRect && !(layerClip == FillBox::PaddingBox && style->hasBorderShape()))
+             geometry.clip(LayoutRect(encloseRectToDevicePixels(*paddingOrContentClipRect, snappingScaleFactor)));
+diff --git a/Source/WebCore/style/values/backgrounds/StyleFillLayers.h b/Source/WebCore/style/values/backgrounds/StyleFillLayers.h
+index 38efe514d550c..6f816debf60c8 100644
+--- a/Source/WebCore/style/values/backgrounds/StyleFillLayers.h
++++ b/Source/WebCore/style/values/backgrounds/StyleFillLayers.h
+@@ -86,6 +86,14 @@ bool hasImageWithAttachment(const CoordinatedValueList<T>& list, FillAttachment
+     });
+ }
+ 
++template<FillLayer T>
++bool hasImageWithClip(const CoordinatedValueList<T>& list, FillBox clip)
++{
++    return std::ranges::any_of(list.usedValues(), [&clip](auto& layer) {
++        return layer.hasImage() && layer.clip() == clip;
++    });
++}
++
+ template<FillLayer T>
+ bool hasHDRContent(const CoordinatedValueList<T>& list)
+ {
+diff --git a/Source/WebCore/rendering/RenderBox.cpp b/Source/WebCore/rendering/RenderBox.cpp
+index 74283ee966206..acf8a8dc2ed57 100644
+--- a/Source/WebCore/rendering/RenderBox.cpp
++++ b/Source/WebCore/rendering/RenderBox.cpp
+@@ -642,7 +642,7 @@ LayoutUnit RenderBox::constrainLogicalWidthByMinMax(LayoutUnit logicalWidth, Lay
+         auto& width = styleToUse.logicalWidth();
+         if (!width.isAuto() && !width.isMinContent() && !width.isMaxContent())
+             return false;
+-        if (effectiveOverflowInlineDirection() != Overflow::Visible)
++        if (isScrollableOverflow(effectiveOverflowInlineDirection()))
+             return false;
+         // A stretched flex/grid item's cross size is determined by the container, not the aspect ratio.
+         if (hasStretchedLogicalWidth())
+@@ -689,7 +689,7 @@ LayoutUnit RenderBox::constrainLogicalHeightByMinMax(LayoutUnit logicalHeight, s
+             return false;
+         if (!intrinsicContentHeight)
+             return false;
+-        if (effectiveOverflowBlockDirection() != Overflow::Visible)
++        if (isScrollableOverflow(effectiveOverflowBlockDirection()))
+             return false;
+         // Stretch only overrides the automatic minimum when the container has a definite cross size.
+         // For grid items, align-self: normal: "If the grid item has no preferred aspect ratio, [...] the grid item is sized as for align-self: stretch. Otherwise, the grid item is sized consistent with the size calculation rules for block-level elements for the corresponding axis." https://drafts.csswg.org/css-grid-1/#grid-item-sizing

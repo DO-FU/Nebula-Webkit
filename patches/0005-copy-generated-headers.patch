@@ -1,0 +1,43 @@
+diff --git a/Source/cmake/WebKitMacros.cmake b/Source/cmake/WebKitMacros.cmake
+index 14821555239..41a9c53fabd 100644
+--- a/Source/cmake/WebKitMacros.cmake
++++ b/Source/cmake/WebKitMacros.cmake
+@@ -1398,10 +1398,28 @@ function(WEBKIT_SYMLINK_FILES target_name)
+             file(MAKE_DIRECTORY ${opt_DESTINATION}/${file_dir})
+             set(dst_file ${opt_DESTINATION}/${file})
+         endif ()
++        if (CMAKE_HOST_WIN32 AND dst_file MATCHES "[.](h|hpp|inl)$")
++            # Forward to the original path so clang-cl sees one pragma-once identity.
++            # Rename a fresh file to avoid writing through an existing hard link.
++            if (NOT dst_file STREQUAL src_file)
++                set(forward "#include \"${src_file}\"\n")
++                set(existing "")
++                if (EXISTS "${dst_file}")
++                    file(READ "${dst_file}" existing LIMIT 1024)
++                endif ()
++                if (NOT existing STREQUAL forward)
++                    file(WRITE "${dst_file}.forward" "${forward}")
++                    file(RENAME "${dst_file}.forward" "${dst_file}")
++                endif ()
++            endif ()
++            list(APPEND dst_files "${dst_file}")
++            list(APPEND forwarded_inputs "${src_file}")
++            continue()
++        endif ()
+         if (CMAKE_HOST_UNIX)
+             set(command ln -sfn)
+         else ()
+-            set(command ${CMAKE_COMMAND} -E create_symlink)
++            set(command ${CMAKE_COMMAND} -E create_hardlink)
+         endif ()
+         add_custom_command(OUTPUT ${dst_file}
+             COMMAND ${command} ${src_file} ${dst_file}
+@@ -1411,7 +1429,7 @@ function(WEBKIT_SYMLINK_FILES target_name)
+         list(APPEND dst_files ${dst_file})
+     endforeach ()
+     _WEBKIT_REMOVE_STALE_INSTALLED_FILES(${target_name} ${dst_files})
+-    add_custom_target(${target_name} ALL DEPENDS ${dst_files})
++    add_custom_target(${target_name} ALL DEPENDS ${dst_files} ${forwarded_inputs})
+ endfunction()
+ 
+ # Copies the PUBLIC and PRIVATE module maps into _modules_dir as module.modulemap and module.private.modulemap.

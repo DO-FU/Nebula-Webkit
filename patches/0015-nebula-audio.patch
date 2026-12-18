@@ -1,0 +1,105 @@
+--- a/Source/WebCore/platform/graphics/win/MediaPlayerPrivateMediaFoundation.cpp
++++ b/Source/WebCore/platform/graphics/win/MediaPlayerPrivateMediaFoundation.cpp
+@@ -30,6 +30,13 @@
+ #if ENABLE(VIDEO) && USE(MEDIA_FOUNDATION)
+ 
+ #include "CachedResourceLoader.h"
++#if ENABLE(MEDIA_SOURCE)
++#include "PlatformMediaResourceLoader.h"
++#include "ResourceRequest.h"
++#include "SharedBuffer.h"
++#include "NebulaBridge.h"
++#include <wtf/WorkQueue.h>
++#endif
+ #include "DocumentView.h"
+ #include "GraphicsContext.h"
+ #include "HWndDC.h"
+@@ -137,6 +144,9 @@
+ 
+ MediaPlayerPrivateMediaFoundation::~MediaPlayerPrivateMediaFoundation()
+ {
++#if ENABLE(MEDIA_SOURCE)
++    cancelLoad();
++#endif
+     notifyDeleted();
+     endSession();
+ }
+@@ -185,6 +195,13 @@
+         return cachedTypes;
+ 
+     cachedTypes.get().add("video/mp4"_s);
++#if ENABLE(MEDIA_SOURCE)
++    cachedTypes.get().add("audio/ogg"_s);
++    cachedTypes.get().add("application/ogg"_s);
++    cachedTypes.get().add("audio/opus"_s);
++    cachedTypes.get().add("audio/flac"_s);
++    cachedTypes.get().add("audio/x-flac"_s);
++#endif
+ 
+     PROPVARIANT propVarMimeTypeArray;
+     PropVariantInit(&propVarMimeTypeArray);
+@@ -242,7 +259,20 @@
+         m_cachedNaturalSize = FloatSize();
+     }
+ 
+-    startCreateMediaSource(url);
++#if ENABLE(MEDIA_SOURCE)
++    cancelLoad();
++    URL address { url };
++    auto path = address.path();
++    if ((address.protocolIsInHTTPFamily() || address.protocolIsFile())
++        && (path.endsWithIgnoringASCIICase(".ogg"_s) || path.endsWithIgnoringASCIICase(".oga"_s)
++        || path.endsWithIgnoringASCIICase(".opus"_s) || path.endsWithIgnoringASCIICase(".flac"_s))) {
++        if (!loadAudioFile(address)) {
++            onNetworkStateChanged(MediaPlayer::NetworkState::FormatError);
++            return;
++        }
++    } else
++#endif
++        startCreateMediaSource(url);
+ 
+     m_networkState = MediaPlayer::NetworkState::Loading;
+     player->networkStateChanged();
+@@ -250,9 +280,18 @@
+     player->readyStateChanged();
+ }
+ 
++#if ENABLE(MEDIA_SOURCE)
++#include "NebulaAudioClient.inc"
++#endif
+ void MediaPlayerPrivateMediaFoundation::cancelLoad()
+ {
+-    notImplemented();
++#if ENABLE(MEDIA_SOURCE)
++    ++m_audioGeneration;
++    if (auto resource = std::exchange(m_audioResource, nullptr)) {
++        resource->setClient(nullptr);
++        resource->shutdown();
++    }
++#endif
+ }
+ 
+ void MediaPlayerPrivateMediaFoundation::play()
+--- a/Source/WebCore/platform/graphics/win/MediaPlayerPrivateMediaFoundation.h
++++ b/Source/WebCore/platform/graphics/win/MediaPlayerPrivateMediaFoundation.h
+@@ -53,6 +53,7 @@
+ #include <wtf/win/Win32Handle.h>
+ 
+ namespace WebCore {
++class PlatformMediaResource;
+ 
+ class MediaPlayerPrivateMediaFoundation final
+     : public MediaPlayerPrivateInterface
+@@ -133,6 +134,12 @@
+ 
+ private:
+ 
++#if ENABLE(MEDIA_SOURCE)
++    RefPtr<PlatformMediaResource> m_audioResource;
++    uint64_t m_audioGeneration { 0 };
++    bool loadAudioFile(const URL&);
++    bool openWave(std::span<const uint8_t>);
++#endif
+     WeakPtr<MediaPlayerPrivateMediaFoundation> m_weakThis;
+     ThreadSafeWeakPtr<MediaPlayer> m_player;
+     bool m_visible;
