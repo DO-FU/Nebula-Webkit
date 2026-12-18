@@ -9,6 +9,7 @@
 
 # LOCAL REFERENCE DOCS (NEVER PUBLISH)
 *.md
+!/README.md
 
 # GENERATED TEST FILES
 __pycache__/
